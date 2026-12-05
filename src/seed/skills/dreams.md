@@ -102,7 +102,7 @@ A feed pulls items from the web into the vault. Any URL can be a feed: a feed it
 1. Call `feed` with the `url` and no `subscribe`. Nothing is written. Read the items.
 2. If the items include links you do not want, call `feed` again with `include` or `exclude` (URL globs: `*` is one path segment, `**` is many) or with CSS selectors (`link_selector`, or `item_selector` with `title_selector`, `date_selector` and `summary_selector`). Repeat until the items look right. Read `warnings`: they name selectors that matched nothing.
 3. Call `feed` with the same options, `subscribe: true`, and `instructions` if the user said what to do with the items. The feed note keeps the options, and the current items are saved.
-4. If `scheduled` is false, call `deploy_task` with `tasks/pull-feeds.json`. It pulls every feed once a day. If it is deployed already, the user is not asked.
+4. If `scheduled` is false, call `deploy_task` with `tasks/pull-feeds.json`. It pulls every feed twice a day. If it is deployed already, the user is not asked.
 
 To change a feed's options, subscribe again to the same URL. To pull now, call `pull_feeds`. Items from a page's links have a URL and a title but no text: to read one, fetch its URL.
 

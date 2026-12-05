@@ -269,7 +269,7 @@ pub struct Subscribed {
     pub items: Vec<NewItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// tasks/pull-feeds.json is deployed here, so the feed is pulled daily.
+    /// tasks/pull-feeds.json is deployed here, so the feed is pulled twice a day.
     pub scheduled: bool,
 }
 
@@ -291,7 +291,7 @@ pub async fn subscribe(
     Ok(Subscribed { feed: feed.path, items, warnings, scheduled: scheduled(vault).await? })
 }
 
-/// Whether tasks/pull-feeds.json is deployed here, so feeds are pulled daily.
+/// Whether tasks/pull-feeds.json is deployed here, so feeds are pulled twice a day.
 pub async fn scheduled(vault: &Vault) -> Result<bool> {
     Ok(crate::task::list(vault).await?.tasks.iter().any(|t| t.path == PULL_TASK && t.status == "deployed"))
 }

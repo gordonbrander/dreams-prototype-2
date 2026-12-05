@@ -103,7 +103,7 @@ pub struct Imported {
     pub added: Vec<String>,
     /// URLs left alone: already a feed, or with no usable path.
     pub skipped: Vec<String>,
-    /// tasks/pull-feeds.json is deployed here, so the feeds are pulled daily.
+    /// tasks/pull-feeds.json is deployed here, so the feeds are pulled twice a day.
     pub scheduled: bool,
 }
 

@@ -208,7 +208,7 @@ struct FeedArgs {
     url: Option<String>,
     #[command(flatten)]
     scrape: feed::Scrape,
-    /// Save the feed and its items. tasks/pull-feeds.json pulls it daily once deployed.
+    /// Save the feed and its items. tasks/pull-feeds.json pulls it twice a day once deployed.
     #[arg(long)]
     subscribe: bool,
     /// The feed note's path. Default: feeds/<url-slug>.md.

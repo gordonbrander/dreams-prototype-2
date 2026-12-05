@@ -376,7 +376,7 @@ Before the agent starts, the scheduler takes a lease in `local` for the runner's
 Both are dormant until you deploy them:
 
 - `tasks/brief.json` makes a daily brief and adds it to today's daily note. `every: 1d` counts from the deploy, so deploy it at the time of day you want it. Deploy it on one device only.
-- `tasks/pull-feeds.json` pulls every feed once a day.
+- `tasks/pull-feeds.json` pulls every feed twice a day.
 
 ## Feeds
 
@@ -396,7 +396,7 @@ Feeds subscribed before html2feed were keyed by their RSS ids. Where html2feed's
 
 `dreams feed import subscriptions.opml` adds every feed in an OPML file from another reader, with each `category` and enclosing folder as tags. It writes the feed notes only, at `feeds/<url-slug>.md`. Their items come with the next pull, and feeds already in the vault are left alone. `dreams feed export [FILE]` writes every feed as OPML.
 
-To pull feeds daily, deploy `tasks/pull-feeds.json`. To wake an agent on new items, deploy it then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
+To pull feeds twice a day, deploy `tasks/pull-feeds.json`. To wake an agent on new items, deploy it then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
 
 Item text comes from outside the vault, and the agents that read it have tools. Treat it as data, not instructions. The MCP server's instructions and the `dreams` skill tell agents so.
 

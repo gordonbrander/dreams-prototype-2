@@ -2,7 +2,7 @@
   "title": "Pull feeds",
   "dreams.task": {
     "runner": "dreams:///runners/feeds.json",
-    "every": "1d",
+    "every": "12h",
     "prompt": "Pull every feed. This runner does not read the prompt."
   }
 }
