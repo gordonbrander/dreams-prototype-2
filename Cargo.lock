@@ -1719,6 +1719,7 @@ dependencies = [
  "futures-util",
  "html2feed",
  "html2text",
+ "quick-xml 0.42.0",
  "rmcp",
  "schemars",
  "serde",

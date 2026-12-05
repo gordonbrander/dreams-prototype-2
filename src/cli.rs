@@ -20,6 +20,7 @@ use crate::error::Error;
 use crate::import::{self, FileResult, Options};
 use crate::mcp;
 use crate::notation;
+use crate::opml;
 use crate::note::{self, Put};
 use crate::peer;
 use crate::search::Search;
@@ -210,7 +211,7 @@ struct FeedArgs {
     /// Save the feed and its items. tasks/pull-feeds.json pulls it daily once deployed.
     #[arg(long)]
     subscribe: bool,
-    /// The feed note's path. Default: feeds/<origin>.md.
+    /// The feed note's path. Default: feeds/<url-slug>.md.
     #[arg(long, requires = "subscribe")]
     path: Option<String>,
     /// The feed note's title. Default: the feed's own.
@@ -227,6 +228,11 @@ enum FeedCmd {
     List,
     /// Pull one feed, or every feed, and print the new items.
     Pull { feed: Option<String> },
+    /// Add every feed in an OPML file. Writes feed notes only, at feeds/<url-slug>.md, with each `category` and enclosing folder as tags;
+    /// tasks/pull-feeds.json pulls their items. Feeds already here are left alone.
+    Import { file: PathBuf },
+    /// Write every feed as OPML, to FILE or stdout.
+    Export { file: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -585,7 +591,7 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
         Command::Feed(args) => {
             let v = open(&dir, &cli.session).await?;
             match (args.cmd, args.url) {
-                (None, None) => return Err(Error::invalid("give a URL, or `feed list` or `feed pull`").into()),
+                (None, None) => return Err(Error::invalid("give a URL, or `feed list`, `pull`, `import` or `export`").into()),
                 (None, Some(url)) if args.subscribe => {
                     let s = feed::subscribe(&v, &url, &args.scrape, args.path, args.title, args.instructions).await?;
                     if json {
@@ -610,6 +616,24 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                     print_json(out, &feeds)?;
                 }
                 (Some(FeedCmd::Pull { feed: only }), _) => print_json(out, &feed::pull(&v, only.as_deref()).await?)?,
+                (Some(FeedCmd::Import { file }), _) => {
+                    let r = opml::import(&v, &std::fs::read_to_string(&file)?).await?;
+                    if json {
+                        print_json(out, &r)?;
+                    } else {
+                        writeln!(out, "added {} feeds, skipped {} (already feeds)", r.added.len(), r.skipped.len())?;
+                        if !r.scheduled {
+                            writeln!(out, "Not pulled on a schedule: run `dreams task deploy {}`.", feed::PULL_TASK)?;
+                        }
+                    }
+                }
+                (Some(FeedCmd::Export { file }), _) => {
+                    let xml = opml::export(&v).await?;
+                    match file {
+                        Some(f) => std::fs::write(f, xml)?,
+                        None => write!(out, "{xml}")?,
+                    }
+                }
             }
         }
         Command::Remote(cmd) => {

@@ -193,7 +193,7 @@ pub struct FeedParams {
     pub subscribe: bool,
     #[serde(flatten)]
     pub scrape: feed::Scrape,
-    /// With subscribe: the feed note's path. Default feeds/<origin>.md.
+    /// With subscribe: the feed note's path. Default feeds/<url-slug>.md.
     pub path: Option<String>,
     /// With subscribe: the feed note's title. Default the feed's own.
     pub title: Option<String>,

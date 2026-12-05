@@ -388,11 +388,13 @@ dreams feed pull
 
 `dreams feed <url>` turns any URL into a feed with [html2feed](https://crates.io/crates/html2feed). If the URL is a feed (RSS, Atom, JSON Feed), or a page that links to one, you get that feed. If not, you get one built from the page's links and its sitemap. Without `--subscribe` it prints the items and writes nothing. That lets you narrow them first with html2feed's options: `-i/--include` and `-e/--exclude` URL globs, `-s/--item-selector`, `--link-selector`, `--title-selector`, `--date-selector` and `--summary-selector` CSS, `-n/--limit`, and `--force-scrape`. Agents have the same thing as the `feed` tool.
 
-`--subscribe` writes a feed note (`feeds/<origin>.md`, or `--path`) with the URL, those options, and optional `instructions` for the agent that reads its items, and saves the current items. Each pull uses the stored options and writes only new items. Subscribing again replaces the options. Items built from a page's links have a URL, a title and often a date, but no body: an agent that needs the text fetches the page.
+`--subscribe` writes a feed note (`feeds/<url-slug>.md`, or `--path`) with the URL, those options, and optional `instructions` for the agent that reads its items, and saves the current items. Each pull uses the stored options and writes only new items. Subscribing again replaces the options. Items built from a page's links have a URL, a title and often a date, but no body: an agent that needs the text fetches the page.
 
 An item's id is derived from the feed and the item's key (html2feed's item id: the feed's own id, else the canonical URL). So two devices that pull the same feed write the same entities, and a sync merges them instead of duplicating them. Deleting an item keeps its feed and key, so a later pull does not bring it back.
 
 Feeds subscribed before html2feed were keyed by their RSS ids. Where html2feed's id differs, their next pull saves those items once more.
+
+`dreams feed import subscriptions.opml` adds every feed in an OPML file from another reader, with each `category` and enclosing folder as tags. It writes the feed notes only, at `feeds/<url-slug>.md`. Their items come with the next pull, and feeds already in the vault are left alone. `dreams feed export [FILE]` writes every feed as OPML.
 
 To pull feeds daily, deploy `tasks/pull-feeds.json`. To wake an agent on new items, deploy it then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
 

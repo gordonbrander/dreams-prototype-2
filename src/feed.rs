@@ -142,6 +142,7 @@ pub struct Feed {
     pub path: String,
     pub url: String,
     pub title: Option<String>,
+    pub tags: Vec<String>,
     pub instructions: Option<String>,
     pub scrape: Scrape,
 }
@@ -153,6 +154,7 @@ impl Feed {
         Ok(Feed {
             entity: note.entity.clone(),
             title: note.text(note::TITLE).map(str::to_string),
+            tags: note.texts(note::TAG),
             instructions: note.text(INSTRUCTIONS).map(str::to_string),
             scrape: Scrape::from_note(note),
             url,
@@ -166,9 +168,10 @@ impl Feed {
     }
 }
 
-/// The path a new feed gets when it is given none: `feeds/<origin-slug>.md`.
+/// The path a new feed gets when it is given none: `feeds/<url-slug>.md`,
+/// so two feeds on one host get two paths.
 pub fn default_path(url: &str) -> Result<String> {
-    match crate::slug::origin_slug(url) {
+    match crate::slug::url_slug(url) {
         s if s.is_empty() => Err(Error::invalid(format!("cannot make a path from {url:?}; pass a path"))),
         s => Ok(format!("feeds/{s}.md")),
     }
@@ -283,19 +286,24 @@ pub async fn subscribe(
 ) -> Result<Subscribed> {
     let (f, warnings) = fetch(url, scrape).await?;
     let title = title.or(Some(f.title.clone()).filter(|t| !t.trim().is_empty()));
-    let feed = add(vault, url, scrape, path, title, instructions).await?;
+    let feed = add(vault, url, scrape, path, title, None, instructions).await?;
     let items = apply(vault, &feed, drafts(&feed.base(), &f)).await?;
-    let scheduled = crate::task::list(vault).await?.tasks.iter().any(|t| t.path == PULL_TASK && t.status == "deployed");
-    Ok(Subscribed { feed: feed.path, items, warnings, scheduled })
+    Ok(Subscribed { feed: feed.path, items, warnings, scheduled: scheduled(vault).await? })
 }
 
-/// Write the feed note, and nothing else.
+/// Whether tasks/pull-feeds.json is deployed here, so feeds are pulled daily.
+pub async fn scheduled(vault: &Vault) -> Result<bool> {
+    Ok(crate::task::list(vault).await?.tasks.iter().any(|t| t.path == PULL_TASK && t.status == "deployed"))
+}
+
+/// Write the feed note, and nothing else. Fields given as None are left alone.
 pub async fn add(
     vault: &Vault,
     url: &str,
     scrape: &Scrape,
     path: Option<String>,
     title: Option<String>,
+    tags: Option<Vec<String>>,
     instructions: Option<String>,
 ) -> Result<Feed> {
     let path = match path {
@@ -307,7 +315,7 @@ pub async fn add(
     if let Some(i) = instructions {
         fields.insert(INSTRUCTIONS.into(), json!(i));
     }
-    let put = Put { path: Some(path), title, fields, concept: Some("feed".into()), ..Default::default() };
+    let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
     let entity = note::put(vault, put, true).await?;
     Feed::from_note(&note::load(vault, &entity).await?)
 }
@@ -465,8 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn default_paths_use_the_origin_slug() {
-        assert_eq!(default_path("https://news.ycombinator.com/rss").unwrap(), "feeds/news-ycombinator-com.md");
+    fn default_paths_use_the_url_slug() {
+        assert_eq!(default_path("https://news.ycombinator.com/rss").unwrap(), "feeds/news-ycombinator-com-rss.md");
         assert!(default_path("https://").is_err());
     }
 }

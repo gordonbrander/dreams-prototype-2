@@ -74,8 +74,8 @@ async fn a_feed_note_keeps_its_options_and_subscribing_again_replaces_them() {
         force_scrape: true,
         ..Default::default()
     };
-    let f = feed::add(&v, "https://example.com/blog", &scrape, None, None, Some("Note only launches.".into())).await.unwrap();
-    assert_eq!(f.path, "feeds/example-com.md");
+    let f = feed::add(&v, "https://example.com/blog", &scrape, None, None, None, Some("Note only launches.".into())).await.unwrap();
+    assert_eq!(f.path, "feeds/example-com-blog.md");
     let mut include = f.scrape.include.clone();
     include.sort();
     assert_eq!(include, scrape.include);
@@ -83,7 +83,60 @@ async fn a_feed_note_keeps_its_options_and_subscribing_again_replaces_them() {
     assert_eq!(f.instructions.as_deref(), Some("Note only launches."));
 
     let narrower = Scrape { exclude: vec!["https://example.com/blog/team/**".into()], ..Default::default() };
-    let f = feed::add(&v, "https://example.com/blog", &narrower, None, None, None).await.unwrap();
+    let f = feed::add(&v, "https://example.com/blog", &narrower, None, None, None, None).await.unwrap();
     assert_eq!(f.scrape, narrower, "options left out are removed");
     assert_eq!(f.instructions.as_deref(), Some("Note only launches."), "instructions left out are kept");
+}
+
+async fn empty_vault(dirs: &mut Dirs) -> Vault {
+    let dir = std::env::temp_dir().join(format!("dreams-feeds-{}", uuid::Uuid::now_v7()));
+    dirs.0.push(dir.clone());
+    Vault::open(&dir).await.unwrap()
+}
+
+/// (url, title, sorted tags) of every feed.
+async fn feed_set(v: &Vault) -> Vec<(String, Option<String>, Vec<String>)> {
+    let mut out: Vec<_> = feed::feeds(v, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let mut tags = f.tags;
+            tags.sort();
+            (f.url, f.title, tags)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const OPML: &str = r#"<?xml version="1.0"?>
+<opml version="1.0"><head><title>t</title></head><body><outline text="Feeds">
+  <outline text="BPC" title="BPC" category="Visual" xmlUrl="http://pingmag.jp/category/architecture/feed/" />
+  <outline text="BPC" title="BPC" category="Visual,Design" xmlUrl="http://pingmag.jp/category/design/feed/" />
+</outline></body></opml>"#;
+
+#[tokio::test]
+async fn importing_opml_writes_one_feed_per_url_and_importing_again_adds_nothing() {
+    let mut dirs = Dirs(vec![]);
+    let v = empty_vault(&mut dirs).await;
+    let r = dreams::opml::import(&v, OPML).await.unwrap();
+    assert_eq!(r.added, ["feeds/pingmag-jp-category-architecture-feed.md", "feeds/pingmag-jp-category-design-feed.md"]);
+    let set = feed_set(&v).await;
+    assert_eq!(set[1].2, ["design", "feeds", "visual"], "category, then the enclosing folder");
+    assert_eq!(set[0].1.as_deref(), Some("BPC"));
+
+    let again = dreams::opml::import(&v, OPML).await.unwrap();
+    assert!(again.added.is_empty());
+    assert_eq!(again.skipped.len(), 2);
+}
+
+#[tokio::test]
+async fn exported_opml_imports_into_another_vault_as_the_same_feeds() {
+    let mut dirs = Dirs(vec![]);
+    let a = empty_vault(&mut dirs).await;
+    dreams::opml::import(&a, OPML).await.unwrap();
+    let b = empty_vault(&mut dirs).await;
+    dreams::opml::import(&b, &dreams::opml::export(&a).await.unwrap()).await.unwrap();
+    assert_eq!(feed_set(&a).await, feed_set(&b).await);
 }
