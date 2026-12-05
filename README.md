@@ -282,7 +282,7 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 | `changes` | Notes updated since a time. |
 | `list_conflicts`, `resolve_conflict` | See [Conflicts](#conflicts). |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | See [Dreaming](#dreaming-scheduled-tasks). |
-| `pull_feeds` | See [Feeds](#feeds). |
+| `feed`, `pull_feeds` | See [Feeds](#feeds). |
 
 `query`, `describe`, and `search` take an optional `vault`: the petname of a vault you follow.
 
@@ -376,21 +376,25 @@ Before the agent starts, the scheduler takes a lease in `local` for the runner's
 Both are dormant until you deploy them:
 
 - `tasks/brief.json` makes a daily brief and adds it to today's daily note. `every: 1d` counts from the deploy, so deploy it at the time of day you want it. Deploy it on one device only.
-- `tasks/pull-feeds.json` pulls every feed each hour.
+- `tasks/pull-feeds.json` pulls every feed once a day.
 
 ## Feeds
 
 ```
-dreams feed add https://news.ycombinator.com/rss
-dreams feed add https://example.com/changelog --kind html --instructions "Note only breaking changes."
+dreams feed https://www.anthropic.com/research -i 'https://www.anthropic.com/research/**'
+dreams feed https://news.ycombinator.com/rss --subscribe --instructions "Note only posts about AI."
 dreams feed pull
 ```
 
-A feed is a note with a URL, a kind (`rss` or `html`), and optional `instructions` for the agent that reads its items. A pull writes each new item as a note and prints only the new ones. An `html` feed is one page, and a change to the page's text is a new item.
+`dreams feed <url>` turns any URL into a feed with [html2feed](https://crates.io/crates/html2feed). If the URL is a feed (RSS, Atom, JSON Feed), or a page that links to one, you get that feed. If not, you get one built from the page's links and its sitemap. Without `--subscribe` it prints the items and writes nothing. That lets you narrow them first with html2feed's options: `-i/--include` and `-e/--exclude` URL globs, `-s/--item-selector`, `--link-selector`, `--title-selector`, `--date-selector` and `--summary-selector` CSS, `-n/--limit`, and `--force-scrape`. Agents have the same thing as the `feed` tool.
 
-An item's id is derived from the feed and the item's key (its guid, else its link, else its title and date). So two devices that pull the same feed write the same entities, and a sync merges them instead of duplicating them. Deleting an item keeps its feed and key, so a later pull does not bring it back.
+`--subscribe` writes a feed note (`feeds/<origin>.md`, or `--path`) with the URL, those options, and optional `instructions` for the agent that reads its items, and saves the current items. Each pull uses the stored options and writes only new items. Subscribing again replaces the options. Items built from a page's links have a URL, a title and often a date, but no body: an agent that needs the text fetches the page.
 
-To wake an agent on new items, deploy `tasks/pull-feeds.json`, then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
+An item's id is derived from the feed and the item's key (html2feed's item id: the feed's own id, else the canonical URL). So two devices that pull the same feed write the same entities, and a sync merges them instead of duplicating them. Deleting an item keeps its feed and key, so a later pull does not bring it back.
+
+Feeds subscribed before html2feed were keyed by their RSS ids. Where html2feed's id differs, their next pull saves those items once more.
+
+To pull feeds daily, deploy `tasks/pull-feeds.json`. To wake an agent on new items, deploy it then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
 
 Item text comes from outside the vault, and the agents that read it have tools. Treat it as data, not instructions. The MCP server's instructions and the `dreams` skill tell agents so.
 
@@ -558,7 +562,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   task list | deploy [<task>] [--yes] | disable <task> | rm <task>
   task check <task> | run <task> [--now] | runs <task>
   runner add <path> [--timeout 10m] -- <command>... | list
-  feed add <url> [--kind rss|html] [--path P] [--instructions TEXT] | list | pull [<feed>]
+  feed <url> [-i GLOB] [-e GLOB] [-s CSS] [--link-selector CSS] [-n N] [--force-scrape] … [--subscribe [--path P] [--title T] [--instructions TEXT]] | list | pull [<feed>]
   tick | daemon [--interval 1m] [--poll 2s] | daemon install | uninstall
 
   remote add <name> <location> [--public] [--repository DID] [--delegation FILE] | list | rm <name>

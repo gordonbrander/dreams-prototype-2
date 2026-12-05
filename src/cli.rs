@@ -96,9 +96,8 @@ enum Command {
     /// Runners: the commands that start agents.
     #[command(subcommand)]
     Runner(RunnerCmd),
-    /// Feeds pulled into the vault.
-    #[command(subcommand)]
-    Feed(FeedCmd),
+    /// Turn any URL into a feed: preview it, or --subscribe to save it. Also `feed list` and `feed pull`.
+    Feed(FeedArgs),
     /// Fire every due task once, then exit.
     Tick,
     /// Folders this vault syncs with.
@@ -198,20 +197,32 @@ enum RunnerCmd {
     List,
 }
 
+/// Print a URL as a feed: its own feed, the feed it links to, or one built
+/// from its links and sitemap. Nothing is written without --subscribe.
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct FeedArgs {
+    #[command(subcommand)]
+    cmd: Option<FeedCmd>,
+    url: Option<String>,
+    #[command(flatten)]
+    scrape: feed::Scrape,
+    /// Save the feed and its items. tasks/pull-feeds.json pulls it daily once deployed.
+    #[arg(long)]
+    subscribe: bool,
+    /// The feed note's path. Default: feeds/<origin>.md.
+    #[arg(long, requires = "subscribe")]
+    path: Option<String>,
+    /// The feed note's title. Default: the feed's own.
+    #[arg(long, requires = "subscribe")]
+    title: Option<String>,
+    /// What the agent that processes the items must do with them.
+    #[arg(long, requires = "subscribe")]
+    instructions: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum FeedCmd {
-    /// Add a feed. Default path: feeds/<origin>.md.
-    Add {
-        url: String,
-        #[arg(long, default_value = "rss")]
-        kind: String,
-        #[arg(long)]
-        path: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        instructions: Option<String>,
-    },
     /// Every feed.
     List,
     /// Pull one feed, or every feed, and print the new items.
@@ -571,26 +582,26 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 }
             }
         }
-        Command::Feed(cmd) => {
+        Command::Feed(args) => {
             let v = open(&dir, &cli.session).await?;
-            match cmd {
-                FeedCmd::Add { url, kind, path, title, instructions } => {
-                    feed::Kind::parse(&kind)?;
-                    let path = match path {
-                        Some(p) => p,
-                        None => feed::default_path(&url)?,
-                    };
-                    let mut fields = serde_json::Map::new();
-                    fields.insert(feed::URL.into(), json!(url));
-                    fields.insert(feed::KIND.into(), json!(kind));
-                    if let Some(i) = instructions {
-                        fields.insert(feed::INSTRUCTIONS.into(), json!(i));
+            match (args.cmd, args.url) {
+                (None, None) => return Err(Error::invalid("give a URL, or `feed list` or `feed pull`").into()),
+                (None, Some(url)) if args.subscribe => {
+                    let s = feed::subscribe(&v, &url, &args.scrape, args.path, args.title, args.instructions).await?;
+                    if json {
+                        print_json(out, &s)?;
+                    } else {
+                        writeln!(out, "wrote {} with {} new items", s.feed, s.items.len())?;
+                        for w in &s.warnings {
+                            writeln!(out, "warning: {w}")?;
+                        }
+                        if !s.scheduled {
+                            writeln!(out, "Not pulled on a schedule: run `dreams task deploy {}`.", feed::PULL_TASK)?;
+                        }
                     }
-                    let put = Put { path: Some(path.clone()), title, fields, concept: Some("feed".into()), ..Default::default() };
-                    note::put(&v, put, true).await?;
-                    writeln!(out, "wrote {path}")?;
                 }
-                FeedCmd::List => {
+                (None, Some(url)) => print_json(out, &feed::preview(&url, &args.scrape).await?)?,
+                (Some(FeedCmd::List), _) => {
                     let feeds: Vec<Json> = feed::feeds(&v, None)
                         .await?
                         .into_iter()
@@ -598,7 +609,7 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                         .collect();
                     print_json(out, &feeds)?;
                 }
-                FeedCmd::Pull { feed: only } => print_json(out, &feed::pull(&v, only.as_deref()).await?)?,
+                (Some(FeedCmd::Pull { feed: only }), _) => print_json(out, &feed::pull(&v, only.as_deref()).await?)?,
             }
         }
         Command::Remote(cmd) => {

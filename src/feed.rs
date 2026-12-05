@@ -1,20 +1,18 @@
-//! Feeds (SPEC §11): entities with `dreams.feed/url` and `dreams.feed/kind`.
-//! A pull fetches each feed and writes one item entity per entry. An item's
-//! entity id comes from (feed, key), so two devices pulling the same feed
-//! converge on the same entities. An item whose key fact exists was seen;
-//! deleting an item keeps its feed and key facts as that marker.
-//!
-//! Fetching is kept apart from the vault: `gather` fetches and parses
-//! with no commit in progress, `apply` writes.
+//! Feeds (SPEC §11): entities with `dreams.feed/url`, and the html2feed
+//! options that turn the URL into items. html2feed reads any URL: a feed,
+//! the feed a page advertises, or one built from the page's links and
+//! sitemap. A pull writes one item entity per item. An item's entity id
+//! comes from (feed, key), so two devices pulling the same feed converge on
+//! the same entities. An item whose key fact exists was seen; deleting an
+//! item keeps its feed and key facts as that marker.
 
 use std::path::Path;
-use std::time::Duration;
 
-use dialog_artifacts::{ArtifactSelector, Entity};
+use dialog_artifacts::{ArtifactSelector, Entity, Value};
 use dialog_repository::schema::EntityExt as _;
 use schemars::JsonSchema;
-use serde::Serialize;
-use serde_json::{Map, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json, json};
 
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
@@ -22,33 +20,119 @@ use crate::note::{self, Note, Put};
 use crate::vault::{self, Vault};
 
 pub const URL: &str = "dreams.feed/url";
-pub const KIND: &str = "dreams.feed/kind";
 pub const INSTRUCTIONS: &str = "dreams.feed/instructions";
+pub const INCLUDE: &str = "dreams.feed/include";
+pub const EXCLUDE: &str = "dreams.feed/exclude";
+pub const ITEM_SELECTOR: &str = "dreams.feed/item-selector";
+pub const LINK_SELECTOR: &str = "dreams.feed/link-selector";
+pub const TITLE_SELECTOR: &str = "dreams.feed/title-selector";
+pub const DATE_SELECTOR: &str = "dreams.feed/date-selector";
+pub const SUMMARY_SELECTOR: &str = "dreams.feed/summary-selector";
+pub const LIMIT: &str = "dreams.feed/limit";
+pub const FORCE_SCRAPE: &str = "dreams.feed/force-scrape";
 pub const ITEM_FEED: &str = "dreams.feed-item/feed";
 pub const ITEM_KEY: &str = "dreams.feed-item/key";
 
-const TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
-/// Line width for page text. Wide, so text wraps rarely.
-const TEXT_WIDTH: usize = 100;
 /// Characters in a new item's `description`.
 pub const DESCRIPTION_CHARS: usize = 150;
+/// The task that pulls every feed on a schedule.
+pub const PULL_TASK: &str = "tasks/pull-feeds.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// RSS or Atom: one item per entry.
-    Rss,
-    /// One web page, as text.
-    Html,
+/// How a URL becomes items: html2feed's options, named as html2feed-cli
+/// names its flags. The `dreams feed` command, the `feed` tool and the feed
+/// note all use this one shape.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema, clap::Args)]
+pub struct Scrape {
+    /// Keep only item URLs matching these globs. `*` matches one path segment, `**` many.
+    #[arg(short, long, value_name = "PATTERN")]
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Drop item URLs matching these globs. Wins over include.
+    #[arg(short, long, value_name = "PATTERN")]
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// CSS: each match is one item; the selectors below search inside it.
+    #[arg(short = 's', long, value_name = "CSS")]
+    #[serde(default)]
+    pub item_selector: Option<String>,
+    /// CSS for item links: the first match in each item, or every match on the page without item_selector. Default a[href].
+    #[arg(long, value_name = "CSS")]
+    #[serde(default)]
+    pub link_selector: Option<String>,
+    /// CSS for the item title: text of the first match in the item. Needs item_selector.
+    #[arg(long, value_name = "CSS", requires = "item_selector")]
+    #[serde(default)]
+    pub title_selector: Option<String>,
+    /// CSS for the item date: `datetime` attribute or text of the first match in the item. Needs item_selector.
+    #[arg(long, value_name = "CSS", requires = "item_selector")]
+    #[serde(default)]
+    pub date_selector: Option<String>,
+    /// CSS for the item summary: text of the first match in the item. Needs item_selector.
+    #[arg(long, value_name = "CSS", requires = "item_selector")]
+    #[serde(default)]
+    pub summary_selector: Option<String>,
+    /// Max items. Default 100.
+    #[arg(short = 'n', long, value_name = "N")]
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Ignore any real feed and build the feed from the page's HTML.
+    #[arg(long)]
+    #[serde(default)]
+    pub force_scrape: bool,
 }
 
-impl Kind {
-    pub fn parse(text: &str) -> Result<Kind> {
-        match text {
-            "rss" => Ok(Kind::Rss),
-            "html" => Ok(Kind::Html),
-            _ => Err(Error::invalid(format!("unknown feed kind {text:?}: use rss or html"))),
+impl Scrape {
+    pub fn options(&self) -> html2feed::Options {
+        html2feed::Options {
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            selectors: html2feed::Selectors {
+                item: self.item_selector.clone(),
+                link: self.link_selector.clone(),
+                title: self.title_selector.clone(),
+                date: self.date_selector.clone(),
+                summary: self.summary_selector.clone(),
+            },
+            limit: self.limit.unwrap_or(html2feed::Options::default().limit),
+            force_scrape: self.force_scrape,
+            ..Default::default()
         }
+    }
+
+    pub fn from_note(note: &Note) -> Scrape {
+        let text = |the| note.text(the).map(str::to_string);
+        Scrape {
+            include: note.texts(INCLUDE),
+            exclude: note.texts(EXCLUDE),
+            item_selector: text(ITEM_SELECTOR),
+            link_selector: text(LINK_SELECTOR),
+            title_selector: text(TITLE_SELECTOR),
+            date_selector: text(DATE_SELECTOR),
+            summary_selector: text(SUMMARY_SELECTOR),
+            limit: note.first(LIMIT).and_then(crate::value::natural).map(|n| n as usize),
+            force_scrape: matches!(note.first(FORCE_SCRAPE), Some(Value::Boolean(true))),
+        }
+    }
+
+    /// Every option as a note field. An option left out is null, which
+    /// removes it, so subscribing again replaces the options.
+    pub fn fields(&self) -> Map<String, Json> {
+        let list = |v: &Vec<String>| if v.is_empty() { Json::Null } else { json!(v) };
+        let opt = |v: &Option<String>| v.as_ref().map_or(Json::Null, |s| json!(s));
+        [
+            (INCLUDE, list(&self.include)),
+            (EXCLUDE, list(&self.exclude)),
+            (ITEM_SELECTOR, opt(&self.item_selector)),
+            (LINK_SELECTOR, opt(&self.link_selector)),
+            (TITLE_SELECTOR, opt(&self.title_selector)),
+            (DATE_SELECTOR, opt(&self.date_selector)),
+            (SUMMARY_SELECTOR, opt(&self.summary_selector)),
+            (LIMIT, self.limit.map_or(Json::Null, |n| json!(n))),
+            (FORCE_SCRAPE, if self.force_scrape { json!(true) } else { Json::Null }),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
     }
 }
 
@@ -57,9 +141,9 @@ pub struct Feed {
     pub entity: Entity,
     pub path: String,
     pub url: String,
-    pub kind: Kind,
     pub title: Option<String>,
     pub instructions: Option<String>,
+    pub scrape: Scrape,
 }
 
 impl Feed {
@@ -68,9 +152,9 @@ impl Feed {
         let url = note.text(URL).ok_or_else(|| Error::invalid(format!("{path} has no {URL}")))?.to_string();
         Ok(Feed {
             entity: note.entity.clone(),
-            kind: Kind::parse(note.text(KIND).unwrap_or_default())?,
             title: note.text(note::TITLE).map(str::to_string),
             instructions: note.text(INSTRUCTIONS).map(str::to_string),
+            scrape: Scrape::from_note(note),
             url,
             path,
         })
@@ -82,10 +166,10 @@ impl Feed {
     }
 }
 
-/// The path `feed add` uses when it is given none: `feeds/<origin-slug>.md`.
+/// The path a new feed gets when it is given none: `feeds/<origin-slug>.md`.
 pub fn default_path(url: &str) -> Result<String> {
     match crate::slug::origin_slug(url) {
-        s if s.is_empty() => Err(Error::invalid(format!("cannot make a path from {url:?}; pass --path"))),
+        s if s.is_empty() => Err(Error::invalid(format!("cannot make a path from {url:?}; pass a path"))),
         s => Ok(format!("feeds/{s}.md")),
     }
 }
@@ -97,81 +181,135 @@ pub struct Draft {
     pub path: String,
     pub title: Option<String>,
     pub content: Option<String>,
-    /// Item attributes other than feed and key, by name: url, guid, published.
-    pub fields: Vec<(&'static str, String)>,
+    pub url: Option<String>,
+    pub published: Option<String>,
 }
 
-/// Turn fetched bytes into the items to write. Pure.
-pub fn parse(feed: &Feed, bytes: &[u8]) -> Result<Vec<Draft>> {
-    match feed.kind {
-        Kind::Rss => parse_entries(feed, bytes),
-        Kind::Html => {
-            let content = html2text::config::plain()
-                .string_from_read(bytes, TEXT_WIDTH)
-                .map_err(|e| Error::invalid(format!("reading {}: {e}", feed.url)))?;
-            Ok(vec![Draft {
-                key: "page".into(),
-                path: format!("{}/page.md", feed.base()),
-                title: Some(feed.title.clone().unwrap_or_else(|| feed.url.clone())),
-                content: Some(content),
-                fields: vec![("url", feed.url.clone())],
-            }])
-        }
-    }
+/// Fetch `url` and turn it into a feed, with html2feed's warnings
+/// (selectors that matched nothing, a source with no items).
+pub async fn fetch(url: &str, scrape: &Scrape) -> Result<(html2feed::Feed, Vec<String>)> {
+    html2feed::feed_for(&html2feed::client(), url, &scrape.options()).await.map_err(|e| Error::invalid(e.to_string()))
 }
 
-/// One item per entry, oldest first. Feeds list the newest first.
-fn parse_entries(feed: &Feed, bytes: &[u8]) -> Result<Vec<Draft>> {
-    // No generated ids: feed-rs falls back to a random UUID, which would
-    // make each pull see every entry as new.
-    let parsed = feed_rs::parser::Builder::new()
-        .id_generator(|_, _, _| String::new())
-        .build()
-        .parse(bytes)
-        .map_err(|e| Error::invalid(format!("reading {}: {e}", feed.url)))?;
-    let mut drafts = Vec::new();
-    for entry in parsed.entries.into_iter().rev() {
-        let link = entry.links.first().map(|l| l.href.clone());
-        let title = entry.title.map(|t| t.content.trim().to_string()).filter(|t| !t.is_empty());
-        let published = entry.published.or(entry.updated).map(|d| d.to_rfc3339());
-        let content = entry.content.and_then(|c| c.body).or(entry.summary.map(|s| s.content));
-        let key = if !entry.id.is_empty() {
-            entry.id.clone()
-        } else if let Some(l) = &link {
-            l.clone()
-        } else {
-            format!("{}\n{}", title.as_deref().unwrap_or_default(), published.as_deref().unwrap_or_default())
-        };
-        if key.trim().is_empty() {
-            continue;
-        }
-        let fields = [("guid", Some(entry.id).filter(|g| !g.is_empty())), ("url", link), ("published", published)]
-            .into_iter()
-            .filter_map(|(k, v)| Some((k, v?)))
-            .collect();
-        drafts.push(Draft { path: format!("{}/{}.md", feed.base(), sha256_hex(key.as_bytes())), key, title, content, fields });
-    }
-    Ok(drafts)
+/// The items to write under `base`, oldest first. Pure.
+pub fn drafts(base: &str, feed: &html2feed::Feed) -> Vec<Draft> {
+    feed.items
+        .iter()
+        .rev()
+        .filter(|i| !i.id.trim().is_empty())
+        .map(|i| Draft {
+            key: i.id.clone(),
+            path: format!("{base}/{}.md", sha256_hex(i.id.as_bytes())),
+            title: i.title.clone(),
+            content: i.content_html.clone().or_else(|| i.summary.clone()),
+            url: i.url.clone(),
+            published: i.date_published.map(|d| d.to_string()),
+        })
+        .collect()
 }
 
-/// GET `url`. A status that is not 2xx is an error.
-pub fn fetch(url: &str) -> Result<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .user_agent(concat!("dreams/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    let fail = |e: ureq::Error| Error::invalid(format!("fetching {url}: {e}"));
-    agent.get(url).call().map_err(fail)?.body_mut().with_config().limit(MAX_BODY_BYTES).read_to_vec().map_err(fail)
-}
-
-/// A new item as a pull reports it.
+/// An item as a preview or a pull reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct NewItem {
-    pub path: String,
+    /// Where the item was written. None in a preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
     /// The start of the content as plain text.
     pub description: String,
+}
+
+impl NewItem {
+    fn of(d: &Draft, path: Option<String>) -> NewItem {
+        // Content is often HTML.
+        let content = d.content.clone().unwrap_or_default();
+        let text = html2text::config::plain_no_decorate().string_from_read(content.as_bytes(), 10_000).unwrap_or(content);
+        NewItem {
+            path,
+            title: d.title.clone().unwrap_or_default(),
+            url: d.url.clone(),
+            published: d.published.clone(),
+            description: crate::text::truncate(&text, DESCRIPTION_CHARS),
+        }
+    }
+}
+
+/// What a URL would give as a feed. Nothing is written.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Preview {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_page_url: Option<String>,
+    /// Oldest first.
+    pub items: Vec<NewItem>,
+    /// Selectors that matched nothing, or a source with no items.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+pub async fn preview(url: &str, scrape: &Scrape) -> Result<Preview> {
+    let (f, warnings) = fetch(url, scrape).await?;
+    let items = drafts("", &f).iter().map(|d| NewItem::of(d, None)).collect();
+    Ok(Preview { title: f.title, home_page_url: f.home_page_url, items, warnings })
+}
+
+/// A subscription as it was written.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Subscribed {
+    /// The feed note's path.
+    pub feed: String,
+    /// The items saved now, oldest first.
+    pub items: Vec<NewItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// tasks/pull-feeds.json is deployed here, so the feed is pulled daily.
+    pub scheduled: bool,
+}
+
+/// Write the feed note with `scrape` as its options, then save its items.
+/// Subscribing again to the same path replaces its options and saves only
+/// unseen items. Fields given as None are left alone.
+pub async fn subscribe(
+    vault: &Vault,
+    url: &str,
+    scrape: &Scrape,
+    path: Option<String>,
+    title: Option<String>,
+    instructions: Option<String>,
+) -> Result<Subscribed> {
+    let (f, warnings) = fetch(url, scrape).await?;
+    let title = title.or(Some(f.title.clone()).filter(|t| !t.trim().is_empty()));
+    let feed = add(vault, url, scrape, path, title, instructions).await?;
+    let items = apply(vault, &feed, drafts(&feed.base(), &f)).await?;
+    let scheduled = crate::task::list(vault).await?.tasks.iter().any(|t| t.path == PULL_TASK && t.status == "deployed");
+    Ok(Subscribed { feed: feed.path, items, warnings, scheduled })
+}
+
+/// Write the feed note, and nothing else.
+pub async fn add(
+    vault: &Vault,
+    url: &str,
+    scrape: &Scrape,
+    path: Option<String>,
+    title: Option<String>,
+    instructions: Option<String>,
+) -> Result<Feed> {
+    let path = match path {
+        Some(p) => p,
+        None => default_path(url)?,
+    };
+    let mut fields = scrape.fields();
+    fields.insert(URL.into(), json!(url));
+    if let Some(i) = instructions {
+        fields.insert(INSTRUCTIONS.into(), json!(i));
+    }
+    let put = Put { path: Some(path), title, fields, concept: Some("feed".into()), ..Default::default() };
+    let entity = note::put(vault, put, true).await?;
+    Feed::from_note(&note::load(vault, &entity).await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -219,23 +357,22 @@ pub fn item_entity(feed: &Entity, key: &str) -> Entity {
     Entity::of(&(feed.to_string(), key.to_string()))
 }
 
-/// Write the items not seen before, and return them.
-/// - An item whose key fact exists was seen: skip it, even when the feed edited it.
-/// - An html page whose text changed is new again.
+/// Write the items not seen before, and return them. An item whose key
+/// fact exists was seen: skip it, even when the feed edited it.
 pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec<NewItem>> {
     let mut new = Vec::new();
     for d in drafts {
         let entity = item_entity(&feed.entity, &d.key);
-        let item = note::load(vault, &entity).await?;
-        let seen = !item.values(ITEM_KEY).is_empty();
-        if seen && (feed.kind == Kind::Rss || item.text(note::CONTENT) == d.content.as_deref() || item.path().is_none()) {
+        if !note::load(vault, &entity).await?.values(ITEM_KEY).is_empty() {
             continue;
         }
         let mut fields = Map::new();
         fields.insert(ITEM_FEED.into(), json!(feed.entity.to_string()));
         fields.insert(ITEM_KEY.into(), json!(d.key));
-        for (name, v) in &d.fields {
-            fields.insert(format!("dreams.feed-item/{name}"), json!(v));
+        for (name, v) in [("url", &d.url), ("published", &d.published)] {
+            if let Some(v) = v {
+                fields.insert(format!("dreams.feed-item/{name}"), json!(v));
+            }
         }
         let put = Put {
             entity: Some(entity.to_string()),
@@ -246,32 +383,17 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
             ..Default::default()
         };
         note::put(vault, put, true).await?;
-        let content = d.content.unwrap_or_default();
-        let text = match feed.kind {
-            // Feed content is often HTML.
-            Kind::Rss => html2text::config::plain_no_decorate().string_from_read(content.as_bytes(), 10_000).unwrap_or(content),
-            Kind::Html => content,
-        };
-        new.push(NewItem {
-            path: d.path,
-            title: d.title.unwrap_or_default(),
-            description: crate::text::truncate(&text, DESCRIPTION_CHARS),
-        });
+        new.push(NewItem::of(&d, Some(d.path.clone())));
     }
     Ok(new)
 }
 
-/// Fetch, parse and write one feed or every feed. Fetches run on a
-/// blocking thread with no commit in progress.
+/// Fetch and write one feed or every feed, each with its stored options.
 pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
     let mut report = PullReport::default();
     for feed in feeds(vault, only).await? {
-        let f = feed.clone();
-        let fetched = tokio::task::spawn_blocking(move || fetch(&f.url).and_then(|b| parse(&f, &b)))
-            .await
-            .map_err(|e| Error::invalid(e.to_string()))?;
-        let applied = match fetched {
-            Ok(drafts) => apply(vault, &feed, drafts).await,
+        let applied = match fetch(&feed.url, &feed.scrape).await {
+            Ok((f, _)) => apply(vault, &feed, drafts(&feed.base(), &f)).await,
             Err(e) => Err(e),
         };
         match applied {
@@ -297,48 +419,49 @@ pub fn is_item(note: &Note) -> bool {
 mod tests {
     use super::*;
 
-    pub fn feed(kind: Kind) -> Feed {
-        Feed {
-            entity: Entity::new().unwrap(),
-            path: "feeds/example-com.md".into(),
-            url: "https://example.com/feed".into(),
-            kind,
-            title: None,
-            instructions: None,
+    fn item(id: &str, content: Option<&str>, summary: Option<&str>) -> html2feed::Item {
+        html2feed::Item {
+            id: id.into(),
+            title: Some(id.to_uppercase()),
+            content_html: content.map(Into::into),
+            summary: summary.map(Into::into),
+            ..Default::default()
         }
     }
 
-    pub const RSS: &str = r#"<?xml version="1.0"?>
-<rss version="2.0"><channel><title>Example</title><link>https://example.com/</link>
-  <item><title>Newest</title><guid>g-2</guid><link>https://example.com/2</link>
-    <description>&lt;p&gt;Second &lt;b&gt;post&lt;/b&gt;&lt;/p&gt;</description>
-    <pubDate>Tue, 22 Sep 2026 10:00:00 GMT</pubDate></item>
-  <item><title>No guid</title><link>https://example.com/1</link><description>First</description></item>
-  <item><title>Only a title</title></item>
-</channel></rss>"#;
-
     #[test]
-    fn rss_items_are_oldest_first_with_stable_keys() {
-        let f = feed(Kind::Rss);
-        let drafts = parse(&f, RSS.as_bytes()).unwrap();
-        let titles: Vec<&str> = drafts.iter().map(|d| d.title.as_deref().unwrap()).collect();
-        assert_eq!(titles, ["Only a title", "No guid", "Newest"]);
-        let newest = &drafts[2];
-        assert_eq!(newest.key, "g-2");
-        assert_eq!(newest.path, format!("feeds/example-com/{}.md", sha256_hex(b"g-2")));
-        assert!(newest.fields.contains(&("url", "https://example.com/2".into())));
-        assert_eq!(drafts[1].key, "https://example.com/1", "no guid: the link is the key");
-        assert_eq!(drafts[0].key, "Only a title\n", "no guid or link: title and date");
-        assert_eq!(parse(&f, RSS.as_bytes()).unwrap(), drafts, "a second parse gives the same drafts");
+    fn drafts_are_oldest_first_with_stable_keys() {
+        let feed = html2feed::parse_feed(b"<rss version=\"2.0\"><channel><title>T</title></channel></rss>", &"https://example.com/rss".parse().unwrap()).unwrap();
+        // html2feed lists the newest first.
+        let feed = html2feed::Feed {
+            items: vec![item("new", Some("<p>Body</p>"), Some("Sum")), item(" ", None, None), item("old", None, Some("Sum"))],
+            ..feed
+        };
+        let d = drafts("feeds/example-com", &feed);
+        let keys: Vec<&str> = d.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, ["old", "new"], "oldest first; an empty id is skipped");
+        assert_eq!(d[1].path, format!("feeds/example-com/{}.md", sha256_hex(b"new")));
+        assert_eq!(d[1].content.as_deref(), Some("<p>Body</p>"), "content wins over summary");
+        assert_eq!(d[0].content.as_deref(), Some("Sum"));
+        assert_eq!(drafts("feeds/example-com", &feed), d, "the same feed gives the same drafts");
     }
 
     #[test]
-    fn html_is_one_page_of_text() {
-        let a = parse(&feed(Kind::Html), b"<html><body><h1>Hello</h1><p>World</p></body></html>").unwrap();
-        assert_eq!(a.len(), 1);
-        assert_eq!(a[0].path, "feeds/example-com/page.md");
-        let content = a[0].content.as_deref().unwrap();
-        assert!(content.contains("Hello") && content.contains("World") && !content.contains("<p>"), "{content}");
+    fn scrape_options_round_trip_through_fields() {
+        let s = Scrape {
+            include: vec!["https://example.com/blog/**".into()],
+            item_selector: Some("article".into()),
+            title_selector: Some("h2".into()),
+            limit: Some(5),
+            force_scrape: true,
+            ..Default::default()
+        };
+        let f = s.fields();
+        assert_eq!(f[INCLUDE], json!(["https://example.com/blog/**"]));
+        assert_eq!(f[EXCLUDE], Json::Null, "an option left out is removed");
+        let o = s.options();
+        assert_eq!((o.limit, o.selectors.title.as_deref(), o.force_scrape), (5, Some("h2"), true));
+        assert_eq!(Scrape::default().options().limit, 100);
     }
 
     #[test]

@@ -22,7 +22,7 @@ dialog-ucan-core = { git = "https://github.com/dialog-db/dialog-db", tag = "v0.4
 dialog-varsig = { git = "https://github.com/dialog-db/dialog-db", tag = "v0.4.0-rc.2" }
 anyhow = "1"
 diffy = "0.5"
-feed-rs = "2.4"
+html2feed = "0.3"
 html2text = "0.17"
 clap = { version = "4.6", features = ["derive", "env"] }
 futures-util = "0.3"

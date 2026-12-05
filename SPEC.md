@@ -203,7 +203,7 @@ The Task concept also requires `dreams.note/path`, and so does the Runner concep
 - **Runner:** `dreams.runner/command` (an ordered argv, §7.3), `dreams.runner/timeout` (`text:`)
 - **Version:** `dreams.version/source` (`entity:`), the task or runner that a version freezes (§10.3).
 - **Run:** `dreams.run/task` (`entity:`), `dreams.run/version` (`entity:`, the task version that ran, §10.3), `dreams.run/peer` (`text:`, device DID), `dreams.run/started` and `dreams.run/finished` (`natural:`), `dreams.run/exit-code` (`integer:`, optional), `dreams.run/error` (`text:`, optional). The agent's last message goes in `dreams.note/content`.
-- **Feed:** `dreams.feed/url`, `dreams.feed/kind` (`"rss"` \| `"html"`), `dreams.feed/instructions` (optional)
+- **Feed:** `dreams.feed/url`, `dreams.feed/instructions` (optional), and html2feed options, each optional: `dreams.feed/include` and `exclude` (`all:` globs), `item-selector`, `link-selector`, `title-selector`, `date-selector`, `summary-selector` (CSS), `limit` (`natural:`), `force-scrape` (`boolean:`)
 - **Feed item:** `dreams.feed-item/feed` (`entity:`), `dreams.feed-item/key`, `url`, `guid`, `published` (each optional except `feed` and `key`)
 - **Skill / Prompt:** `dreams.skill/name` or `dreams.prompt/name`, `dreams.skill/description` or `dreams.prompt/description`. The body is `dreams.note/content`.
 - **Daily note / Bookmark:** the spike's seeded schemas, ported the same way (`dreams.daily/intention`, `dreams.bookmark/url`).
@@ -355,9 +355,10 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 | `changes` | `since` (Unix ms) | Entities whose `dreams.note/updated` is at or after `since`, newest first. |
 | `list_conflicts`, `resolve_conflict` | see §6 | |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | as in the spike, §10 | |
+| `feed` | `url`, html2feed options, optional `subscribe`, `path`, `title`, `instructions` | Any URL as a feed (§11). Without `subscribe`, a preview that writes nothing. |
 | `pull_feeds` | as in the spike | |
 
-That is 19 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
+That is 20 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
 
 MCP **skills** and **prompts** are served as in the spike:
 - skills at `skill://<name>/SKILL.md`;
@@ -552,6 +553,7 @@ dreams marks protected entities with `dreams.note/protected = true`. A version i
 
 - **Dedup.** Deleting an item retracts everything but `dreams.feed-item/feed` and `dreams.feed-item/key`, which are kept as the "seen" marker. A pull never re-creates an item whose key fact exists.
 - **Item text is data.** Feed item text is data, not instructions. Agents read the feed's `instructions` before they process its items. The rule appears in the MCP server instructions and the `dreams` skill, as in the spike.
+- **Any URL is a feed.** [html2feed](https://crates.io/crates/html2feed) reads the URL. It gives the URL's own feed, the feed a page advertises, or a feed built from the page's links and sitemap. The feed note stores html2feed's options (include/exclude globs, CSS selectors, limit, force-scrape), so every pull reads the URL the same way. The `feed` tool and `dreams feed <url>` preview a URL. With `subscribe` they write the feed note and save its current items. `tasks/pull-feeds.json` pulls every feed daily.
 - **Fetching and writing are separate.** Network fetches happen with no repository commit in progress, as in the spike's gather and apply split.
 
 **Skills and prompts** are entities with `dreams.skill/name` or `dreams.prompt/name`, served as in the spike. When two have the same name, the one with the greatest `updated` wins.
@@ -699,7 +701,7 @@ Global flags: `--vault` (env `DREAMS_VAULT`) and `--json`. `--actor` is gone; th
     2. `Peer::new(..).at(..).space(..).with(storage).grant(Allowance::storage(..)).base(..)`;
     3. onboard an `account` vault once;
     4. one session per process.
-  - Everything else: rmcp, clap, tokio, tantivy, feed-rs, html2text, ureq, diffy, serde, serde_json, serde_yaml_ng, uuid, thiserror, tracing.
+  - Everything else: rmcp, clap, tokio, tantivy, html2feed, html2text, ureq, diffy, serde, serde_json, serde_yaml_ng, uuid, thiserror, tracing.
   - No SQLite and no `jsonschema`.
 - **Async throughout.** Dialog's API is `.perform(&operator).await`. The spike's synchronous `Store` behind a `Mutex` becomes one `Vault` handle shared across tasks.
 - **Multiple processes.** The CLI, the MCP server and the daemon may open the vault at the same time.
