@@ -227,7 +227,7 @@ dreams adds two shorthands, and passes everything else to Dialog as it is:
 - `deduce: {find: [a, b]}` names the result columns.
 - `{assert: {concept: task}, where: {…}}` matches a whole concept: a built-in name (`note`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or a schema note path.
 
-Queries can also use `unless` (negation), comparisons (`==`, `<`, `>=`, `text/like`), and `reduce` (`count`, `count-distinct`, and so on). They time out after 5 seconds, and return 100 rows unless you pass `--limit` (up to 1000).
+Queries can also use `unless` (negation), comparisons (`==`, `<`, `>=`, `text/like`), and `reduce` (`count`, `count-distinct`, and so on). They time out after 5 seconds, and return 100 rows unless you pass `--limit`.
 
 **The one trap: picks.** A premise reads a relation with the pick it states, and `last:` is the default. A premise on `dreams.note/tag` without `pick: "all:"` sees one tag per note, and misses matches without an error. Copy the descriptors from `dreams describe`; they have the right pick.
 
@@ -271,7 +271,7 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 |---|---|
 | `describe` | The map: relations in use, concepts, rules. Start here. |
 | `query` | A Datalog rule in formal notation, run once, read-only. |
-| `search` | Full-text search, with `tag`, `prefix`, `limit`. |
+| `search` | Full-text search, with `tag`, `prefix`. |
 | `get_note` | A note by path, `dreams://` URI, or entity, as Markdown with frontmatter. |
 | `put_note` | Create or update by `path` or `entity`: `title`, `content`, `tags`, `fields` (`{relation: value}`). Optional `concept` validates; optional `expect_updated` refuses the write if the note changed since you read it. |
 | `delete_note` | Retract every fact of a note. |
@@ -280,6 +280,8 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 | `backlinks`, `neighbors` | The link graph around a note. |
 | `history` | Every value a note's relations have held. |
 | `changes` | Notes updated since a time. |
+
+`search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
 | `list_conflicts`, `resolve_conflict` | See [Conflicts](#conflicts). |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | See [Dreaming](#dreaming-scheduled-tasks). |
 | `feed`, `pull_feeds` | See [Feeds](#feeds). |

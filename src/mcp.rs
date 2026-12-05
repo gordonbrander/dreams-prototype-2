@@ -39,7 +39,7 @@ use crate::error::Error;
 use crate::feed;
 use crate::resolve::{self, Reply};
 use crate::task::{self, Deploy};
-use crate::notation::{self, DEFAULT_LIMIT, define_rule};
+use crate::notation::{self, define_rule};
 use crate::note::{self, Put};
 use crate::prompt;
 use crate::search::Search;
@@ -73,6 +73,35 @@ fn ok(v: impl Serialize) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::structured(v))
 }
 
+/// Page sizes for the tools that page like MCP list methods: the server picks them.
+const SEARCH_PAGE: usize = 20;
+const QUERY_PAGE: usize = 100;
+const CHANGES_PAGE: usize = 100;
+
+/// Where a page starts: an MCP-style opaque `cursor`, which is an offset.
+fn offset(cursor: Option<&str>) -> Result<usize, McpError> {
+    cursor.map_or(Ok(0), |c| c.parse().map_err(|_| McpError::invalid_params(format!("invalid cursor: {c}"), None)))
+}
+
+/// The page of `items` (fetched up to `start + size + 1`) from `start`, and
+/// the cursor of the next page if there is one.
+// ponytail: offset cursors can skip or repeat rows if the vault changes between pages; keyset cursors if that bites.
+fn page<T>(items: Vec<T>, start: usize, size: usize) -> (Vec<T>, Option<String>) {
+    let mut rest: Vec<T> = items.into_iter().skip(start).collect();
+    let next = (rest.len() > size).then(|| (start + size).to_string());
+    rest.truncate(size);
+    (rest, next)
+}
+
+/// `{key: items, "nextCursor": next}`, without `nextCursor` on the last page.
+fn paged<T: Serialize>(key: &str, (items, next): (Vec<T>, Option<String>)) -> Result<CallToolResult, McpError> {
+    let mut v = json!({ key: items });
+    if let Some(next) = next {
+        v["nextCursor"] = json!(next);
+    }
+    ok(v)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DescribeParams {
     /// Only relations starting with this, e.g. `dreams.task` or `me.recipes`.
@@ -86,8 +115,8 @@ pub struct QueryParams {
     /// A Dialog deductive rule in formal notation: `deduce` (or `{"find": [...]}`), `when`,
     /// optional `unless` and `reduce`. A JSON object, or JSON/YAML text. See the dialog skill.
     pub rule: Json,
-    /// Most rows to return. Default 100, max 1000.
-    pub limit: Option<usize>,
+    /// A previous result's `nextCursor`, for the next page.
+    pub cursor: Option<String>,
     /// A followed vault's petname. Default: this vault. Queries don't join across vaults.
     pub vault: Option<String>,
 }
@@ -100,8 +129,8 @@ pub struct SearchParams {
     pub tag: Option<String>,
     /// Only notes whose path starts with this.
     pub prefix: Option<String>,
-    /// Default 20, max 200.
-    pub limit: Option<usize>,
+    /// A previous result's `nextCursor`, for the next page.
+    pub cursor: Option<String>,
     /// A followed vault's petname. Default: this vault.
     pub vault: Option<String>,
 }
@@ -132,8 +161,8 @@ pub struct HistoryParams {
 pub struct ChangesParams {
     /// Unix milliseconds. Notes updated at or after this time.
     pub since: u64,
-    /// Default 100, max 1000.
-    pub limit: Option<usize>,
+    /// A previous result's `nextCursor`, for the next page.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -257,18 +286,22 @@ impl Server {
         `deduce: {\"find\": [variables]}`, `when` (premises), optional `unless` and `reduce`. A premise reads one attribute \
         ({\"assert\": {\"with\": {\"is\": <descriptor>}}, \"where\": {\"this\": <entity>, \"is\": <value>}}), a concept \
         ({\"assert\": {\"concept\": \"task\"}, \"where\": {...}}), or a constraint (==, <, >=, text/like). Variables are \
-        {\"?\": {\"name\": \"x\"}}. Returns rows keyed by the `find` names. See the dialog skill for recipes.")]
+        {\"?\": {\"name\": \"x\"}}. Returns rows keyed by the `find` names, 100 a page: pass `nextCursor` back as \
+        `cursor` for the next. See the dialog skill for recipes.")]
     async fn query(&self, Parameters(p): Parameters<QueryParams>) -> Result<CallToolResult, McpError> {
+        let start = offset(p.cursor.as_deref())?;
         let vault = self.on(p.vault.as_deref()).await?;
-        let rows = notation::query(&vault, &p.rule, p.limit.unwrap_or(DEFAULT_LIMIT)).await.map_err(to_mcp)?;
-        ok(json!({ "rows": rows }))
+        let rows = notation::query(&vault, &p.rule, start + QUERY_PAGE + 1).await.map_err(to_mcp)?;
+        paged("rows", page(rows, start, QUERY_PAGE))
     }
 
     #[tool(description = "Full-text search over notes' title (weighted most), tags and content, best match first. \
         Each hit has the entity, path, title, tags, updated, and a snippet with matches in **. Filter by `tag` and by \
-        `prefix` of the path. Omit `q` to list notes, newest first. `vault` searches a followed vault by petname.")]
+        `prefix` of the path. Omit `q` to list notes, newest first. `vault` searches a followed vault by petname. \
+        20 hits a page: pass `nextCursor` back as `cursor` for the next.")]
     async fn search(&self, Parameters(p): Parameters<SearchParams>) -> Result<CallToolResult, McpError> {
-        let limit = p.limit.unwrap_or(20).min(200);
+        let start = offset(p.cursor.as_deref())?;
+        let limit = start + SEARCH_PAGE + 1;
         let q = p.q.as_deref().unwrap_or("");
         let hits = match p.vault.as_deref() {
             None => {
@@ -283,7 +316,7 @@ impl Server {
             }
         }
         .map_err(to_mcp)?;
-        ok(json!({ "hits": hits }))
+        paged("hits", page(hits, start, SEARCH_PAGE))
     }
 
     #[tool(description = "Read a note: every attribute of the entity, grouped by domain, with `content` apart. \
@@ -376,9 +409,12 @@ impl Server {
         ok(json!({ "history": h }))
     }
 
-    #[tool(description = "Notes updated at or after `since` (Unix ms), newest first.")]
+    #[tool(description = "Notes updated at or after `since` (Unix ms), newest first, 100 a page: pass `nextCursor` \
+        back as `cursor` for the next.")]
     async fn changes(&self, Parameters(p): Parameters<ChangesParams>) -> Result<CallToolResult, McpError> {
-        ok(json!({ "notes": changes(&self.vault, p.since, p.limit.unwrap_or(100)).await.map_err(to_mcp)? }))
+        let start = offset(p.cursor.as_deref())?;
+        let notes = changes(&self.vault, p.since, start + CHANGES_PAGE + 1).await.map_err(to_mcp)?;
+        paged("notes", page(notes, start, CHANGES_PAGE))
     }
 
     #[tool(description = "Run a task as it is now, with its runner, on this device, on its schedule. Omit `task` to \
@@ -635,7 +671,7 @@ pub async fn changes(vault: &Vault, since: u64, limit: usize) -> Result<Vec<Json
         rows.push(json!({ "entity": e.to_string(), "path": path, "updated": u }));
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r["updated"].as_u64()));
-    rows.truncate(limit.min(notation::MAX_LIMIT.max(limit)));
+    rows.truncate(limit);
     Ok(rows)
 }
 
@@ -858,6 +894,41 @@ mod tests {
         assert!(matches!(done, CallToolResponse::Complete(_)));
         assert_eq!(status(&s).await, "deployed");
         assert!(matches!(s.deploy_round(t(), None, None, true).await.unwrap(), CallToolResponse::Complete(_)));
+    }
+
+    #[test]
+    fn cursors_page_through_items() {
+        let items: Vec<u32> = (0..5).collect();
+        assert_eq!(offset(None).unwrap(), 0);
+        assert!(offset(Some("nope")).is_err());
+        assert_eq!(page(items.clone(), offset(None).unwrap(), 2), (vec![0, 1], Some("2".into())));
+        assert_eq!(page(items.clone(), offset(Some("2")).unwrap(), 2), (vec![2, 3], Some("4".into())));
+        assert_eq!(page(items.clone(), 4, 2), (vec![4], None));
+        assert_eq!(page(items, 9, 2), (vec![], None));
+    }
+
+    #[tokio::test]
+    async fn search_follows_next_cursor_to_the_end() {
+        let (s, _dir) = server_with_task().await;
+        for i in 0..45 {
+            let put = Put { path: Some(format!("p/{i:02}.md")), content: Some(format!("note {i}")), ..Default::default() };
+            note::put(&s.vault, put, false).await.unwrap();
+        }
+        let (mut seen, mut sizes, mut cursor) = (Vec::new(), Vec::new(), None);
+        loop {
+            let p = SearchParams { q: None, tag: None, prefix: Some("p/".into()), cursor: cursor.take(), vault: None };
+            let r = s.search(Parameters(p)).await.unwrap().structured_content.unwrap();
+            let hits = r["hits"].as_array().unwrap();
+            sizes.push(hits.len());
+            seen.extend(hits.iter().map(|h| h["path"].as_str().unwrap().to_string()));
+            match r.get("nextCursor") {
+                Some(c) => cursor = Some(c.as_str().unwrap().to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(sizes, [20, 20, 5]);
+        let unique: HashSet<_> = seen.iter().collect();
+        assert_eq!((seen.len(), unique.len()), (45, 45));
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub async fn query(vault: &Vault, rule: &Json, limit: usize) -> Result<Vec<Row>>
         Some(reduce) => fold(out, &plan.columns, reduce)?,
         None => out.into_iter().map(|r| project(r, &plan.columns)).collect(),
     };
-    out.truncate(limit.min(MAX_LIMIT));
+    out.truncate(limit);
     Ok(out)
 }
 
