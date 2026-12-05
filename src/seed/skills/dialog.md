@@ -61,7 +61,7 @@ Call `query` with `rule`. A query has these parts:
 - `when`: a list of premises. A row is a set of values for the variables that makes every premise true.
 - `unless` (optional): premises that must be false.
 - `reduce` (optional): counts and sums.
-- `limit` (optional, beside `rule`): the most rows. The default is 100. The maximum is 1000.
+- `cursor` (optional, beside `rule`): a previous result's `nextCursor`. Rows come 100 a page; a result with more has `nextCursor`.
 
 A premise that reads one attribute:
 
@@ -317,7 +317,7 @@ If a query returns no rows:
 
 If a query returns an error, read it. It names the part that is wrong. Fix that part with the `describe` entry.
 
-If a query returns too many rows, add a constraint or set `limit`.
+If a query returns too many rows, add a constraint, or follow `nextCursor` for the rest.
 
 ## Rules
 

@@ -342,8 +342,8 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 | Tool | Input | Output |
 |---|---|---|
 | `describe` | optional `domain` prefix | Attributes in use, each with its full descriptor (`the`, `as`, `pick`, `description`) and a fact count. Relations no concept declares are marked `undeclared`, with the value types seen and `multi` (some entity has more than one value). Also concepts (built-ins and schema notes) by name and in formal notation, and installed rules with their descriptions, quarantined rules flagged. |
-| `query` | `rule` (formal notation, JSON), `limit` (default 100, max 1000) | Rows as JSON objects keyed by the head's field names. Read-only, with a 5 s timeout. |
-| `search` | `q`, optional `tag`, `prefix`, `limit` | Tantivy hits: entity, path, title, snippet, score (§9). |
+| `query` | `rule` (formal notation, JSON), optional `cursor` | Rows as JSON objects keyed by the head's field names. Read-only, with a 5 s timeout. |
+| `search` | `q`, optional `tag`, `prefix`, `cursor` | Tantivy hits: entity, path, title, snippet, score (§9). |
 | `get_note` | `path`, `dreams://` URI, or entity | The note as Markdown with YAML frontmatter. Frontmatter holds the dreams fields and every other attribute of the entity, grouped by domain. |
 | `put_note` | `path` or entity; `title`, `content`, `tags`, `fields` (`{the: value}`); optional `concept`, `expect_updated` | The entity. Updates `updated`, `by` and links. |
 | `delete_note` | `path` or entity | Retracts every fact of the entity (§3.5). |
@@ -352,10 +352,12 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 | `backlinks` | note | Notes that link to it. A canned query, and also a worked example. |
 | `neighbors` | note, `depth` (≤ 2) | The link graph around a note, both directions. |
 | `history` | note, optional `attribute` | Earlier values and when they were superseded (Dialog history). |
-| `changes` | `since` (Unix ms) | Entities whose `dreams.note/updated` is at or after `since`, newest first. |
+| `changes` | `since` (Unix ms), optional `cursor` | Entities whose `dreams.note/updated` is at or after `since`, newest first. |
 | `list_conflicts`, `resolve_conflict` | see §6 | |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | as in the spike, §10 | |
 | `pull_feeds` | as in the spike | |
+
+`search`, `query` and `changes` page like MCP list methods: `cursor` in, `nextCursor` out (absent on the last page), and the server picks the page size (20, 100 and 100). The cursor is opaque; a bad one is error -32602.
 
 That is 19 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
 
