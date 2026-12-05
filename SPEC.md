@@ -359,11 +359,10 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 
 That is 19 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
 
-MCP **resources**, **skills** and **prompts** are served as in the spike:
-- every note at `dreams:///<path>`, as Markdown;
+MCP **skills** and **prompts** are served as in the spike:
 - skills at `skill://<name>/SKILL.md`;
 - prompt entities as MCP prompts;
-- changes on the `subscriptions/listen` stream, driven by a Dialog subscription rather than by polling SQLite.
+- prompt list changes on the `subscriptions/listen` stream. Notes are not resources: they would crowd hosts' pickers, and tracking them meant rescanning the vault.
 
 ### 8.3 The `query` tool in detail
 

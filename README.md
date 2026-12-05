@@ -286,7 +286,7 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 
 `query`, `describe`, and `search` take an optional `vault`: the petname of a vault you follow.
 
-Every note is also a resource at `dreams:///<path>`. Notes with `dreams.skill/name` are served as skills (`skill://<name>/SKILL.md`, through the MCP Skills extension), and notes with `dreams.prompt/name` as prompts (in Claude Code, `/dreams:<name>`). A host that opens `subscriptions/listen` is told when these change.
+Notes with `dreams.skill/name` are served as skills (`skill://<name>/SKILL.md`, through the MCP Skills extension), and notes with `dreams.prompt/name` as prompts (in Claude Code, `/dreams:<name>`). A host that opens `subscriptions/listen` is told when the prompts change.
 
 ### What agents may not do
 
