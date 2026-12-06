@@ -140,3 +140,17 @@ async fn exported_opml_imports_into_another_vault_as_the_same_feeds() {
     dreams::opml::import(&b, &dreams::opml::export(&a).await.unwrap()).await.unwrap();
     assert_eq!(feed_set(&a).await, feed_set(&b).await);
 }
+
+#[tokio::test]
+async fn a_pull_reports_each_unreachable_feed_and_goes_on() {
+    let mut dirs = Dirs(vec![]);
+    let v = empty_vault(&mut dirs).await;
+    // Port 9 (discard) on localhost refuses at once: no network needed.
+    for url in ["http://127.0.0.1:9/b.xml", "http://127.0.0.1:9/a.xml"] {
+        feed::add(&v, url, &Scrape::default(), None, None, None, None).await.unwrap();
+    }
+    let r = feed::pull(&v, None).await.unwrap();
+    assert!(r.feeds.is_empty());
+    let failed: Vec<&str> = r.errors.iter().map(|e| e.feed.as_str()).collect();
+    assert_eq!(failed, ["feeds/127-0-0-1-9-a-xml.md", "feeds/127-0-0-1-9-b-xml.md"], "in path order");
+}

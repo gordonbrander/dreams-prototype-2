@@ -10,6 +10,7 @@ use std::path::Path;
 
 use dialog_artifacts::{ArtifactSelector, Entity, Value};
 use dialog_repository::schema::EntityExt as _;
+use futures_util::StreamExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
@@ -35,6 +36,9 @@ pub const ITEM_KEY: &str = "dreams.feed-item/key";
 
 /// Characters in a new item's `description`.
 pub const DESCRIPTION_CHARS: usize = 150;
+/// Feeds a pull fetches at once.
+const CONCURRENT_FETCHES: usize = 32;
+
 /// The task that pulls every feed on a schedule.
 pub const PULL_TASK: &str = "tasks/pull-feeds.json";
 
@@ -397,10 +401,24 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
 }
 
 /// Fetch and write one feed or every feed, each with its stored options.
+/// Feeds are fetched up to CONCURRENT_FETCHES at once, as they finish, so
+/// one slow host does not hold up the others. All are fetched before any is
+/// written: a fetch left unpolled during a long write would keep its request
+/// timer running and could time out.
 pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
+    let feeds = feeds(vault, only).await?;
+    // Each fetch owns its URL and options: a borrowing closure here is not
+    // general enough for the MCP server's Send bound.
+    let jobs: Vec<(String, Scrape)> = feeds.iter().map(|f| (f.url.clone(), f.scrape.clone())).collect();
+    let mut fetched: Vec<_> = futures_util::stream::iter(jobs.into_iter().enumerate())
+        .map(|(i, (url, scrape))| async move { (i, fetch(&url, &scrape).await) })
+        .buffer_unordered(CONCURRENT_FETCHES)
+        .collect()
+        .await;
+    fetched.sort_by_key(|(i, _)| *i);
     let mut report = PullReport::default();
-    for feed in feeds(vault, only).await? {
-        let applied = match fetch(&feed.url, &feed.scrape).await {
+    for (feed, (_, fetched)) in feeds.into_iter().zip(fetched) {
+        let applied = match fetched {
             Ok((f, _)) => apply(vault, &feed, drafts(&feed.base(), &f)).await,
             Err(e) => Err(e),
         };
