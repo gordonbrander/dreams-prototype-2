@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
 use std::time::Duration;
 
 use dialog_artifacts::{ArtifactSelector, Entity, Instruction, Pick, Value};
@@ -27,7 +26,7 @@ use crate::concepts;
 use crate::error::{Error, Result};
 use crate::notation::{self, MAX_LIMIT};
 use crate::note::{self, Note, Put};
-use crate::runner::{self, Context, Outcome, Runner, parse_duration};
+use crate::runner::{self, Context, Outcome, Runner};
 use crate::text::truncate_bytes;
 use crate::value::{self, to_json};
 use crate::vault::{self, Vault, assert, now_ms};
@@ -48,24 +47,6 @@ pub const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
 const CLAIM_TRIES: u32 = 8;
 
 pub use crate::concepts::Task;
-
-/// What a task's type can't say: `every` is a duration. `check` runs when
-/// a task is loaded, so a task that reaches the scheduler parses.
-impl Task {
-    pub fn every_secs(&self) -> Result<u64> {
-        parse_duration(&self.every.0)
-    }
-
-    pub fn check(&self) -> Result<()> {
-        self.every_secs().map(|_| ())
-    }
-
-    /// Where its receipts go: `runs/<path without extension>/`.
-    pub fn runs_prefix(&self) -> String {
-        let stem = Path::new(&self.path.0).with_extension("");
-        format!("runs/{}/", stem.to_string_lossy())
-    }
-}
 
 /// Every task in the vault: every member of the Task concept. A deploy's
 /// frozen versions have no path, so they are not tasks.

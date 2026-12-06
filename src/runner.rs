@@ -21,41 +21,12 @@ use crate::vault::Vault;
 
 pub const COMMAND: &str = "dreams.runner/command";
 pub const TIMEOUT: &str = "dreams.runner/timeout";
-pub const DEFAULT_TIMEOUT: &str = "10m";
 /// The folder an agent runs in when its task names none.
 pub const DEFAULT_CWD: &str = "workspace";
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
 pub use crate::concepts::Runner;
-
-/// What a runner's type can't say: its command is a JSON argv, its timeout
-/// a duration. `check` runs when a runner is loaded, so a runner that
-/// reaches `fire` or `invoke` parses.
-impl Runner {
-    /// The program and its arguments, before tokens are replaced.
-    pub fn argv(&self) -> Result<Vec<String>> {
-        let bad = || Error::invalid(format!("runner {}: {COMMAND} must be a JSON array of strings, not empty", self.path.0));
-        let argv: Vec<String> = serde_json::from_str(&self.command.0).map_err(|_| bad())?;
-        if argv.is_empty() {
-            return Err(bad());
-        }
-        Ok(argv)
-    }
-
-    pub fn timeout(&self) -> &str {
-        self.timeout.as_ref().map_or(DEFAULT_TIMEOUT, |t| t.0.as_str())
-    }
-
-    pub fn timeout_secs(&self) -> Result<u64> {
-        parse_duration(self.timeout())
-    }
-
-    pub fn check(&self) -> Result<()> {
-        self.argv()?;
-        self.timeout_secs()?;
-        Ok(())
-    }
-}
+pub use crate::concepts::runner::DEFAULT_TIMEOUT;
 
 /// Every runner in the vault: every member of the Runner concept.
 pub async fn all(vault: &Vault) -> Result<Vec<Runner>> {
