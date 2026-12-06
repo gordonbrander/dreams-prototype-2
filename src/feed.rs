@@ -14,6 +14,7 @@ use futures_util::StreamExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
@@ -35,6 +36,10 @@ pub const FORCE_SCRAPE: &str = "dreams.feed/force-scrape";
 pub const ETAG: &str = "dreams.feed/etag";
 /// The feed's `Last-Modified` at the last pull that wrote its items.
 pub const LAST_MODIFIED: &str = "dreams.feed/last-modified";
+/// Pulls in a row that failed.
+pub const FAILURES: &str = "dreams.feed/failures";
+/// Unix ms before which a pull of every feed skips this one.
+pub const RETRY_AFTER: &str = "dreams.feed/retry-after";
 pub const ITEM_FEED: &str = "dreams.feed-item/feed";
 pub const ITEM_KEY: &str = "dreams.feed-item/key";
 
@@ -42,6 +47,9 @@ pub const ITEM_KEY: &str = "dreams.feed-item/key";
 pub const DESCRIPTION_CHARS: usize = 150;
 /// Feeds a pull fetches at once.
 const CONCURRENT_FETCHES: usize = 32;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest a failing feed waits between tries.
+const MAX_BACKOFF_MS: u64 = 30 * DAY_MS;
 
 /// The task that pulls every feed on a schedule.
 pub const PULL_TASK: &str = "tasks/pull-feeds.json";
@@ -155,6 +163,10 @@ pub struct Feed {
     pub scrape: Scrape,
     /// Sent with the next pull: an unchanged feed answers 304 and is skipped.
     pub cache_validators: html2feed::CacheValidators,
+    /// Pulls in a row that failed.
+    pub failures: u64,
+    /// Unix ms before which a pull of every feed skips this one.
+    pub retry_after: Option<u64>,
 }
 
 impl Feed {
@@ -171,6 +183,8 @@ impl Feed {
                 etag: note.text(ETAG).map(str::to_string),
                 last_modified: note.text(LAST_MODIFIED).map(str::to_string),
             },
+            failures: note.first(FAILURES).and_then(crate::value::natural).unwrap_or(0),
+            retry_after: note.first(RETRY_AFTER).and_then(crate::value::natural),
             url,
             path,
         })
@@ -348,6 +362,9 @@ pub async fn add(
     // a 304 would hide them.
     fields.insert(ETAG.into(), Json::Null);
     fields.insert(LAST_MODIFIED.into(), Json::Null);
+    // A fixed URL or new options are worth trying at the next pull.
+    fields.insert(FAILURES.into(), Json::Null);
+    fields.insert(RETRY_AFTER.into(), Json::Null);
     let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
     let entity = note::put(vault, put, true).await?;
     Feed::from_note(&note::load(vault, &entity).await?)
@@ -377,6 +394,10 @@ pub struct PullReport {
     pub feeds: Vec<FeedItems>,
     /// Feeds that failed. The others were still pulled.
     pub errors: Vec<PullError>,
+    /// Feeds skipped because they kept failing, in path order. Each is tried
+    /// again after its dreams.feed/retry-after, or when pulled by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
 }
 
 /// The feeds to pull: one, or every feed in path order.
@@ -429,19 +450,64 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
     Ok(new)
 }
 
-/// Store `cache` on the feed note, for the next pull. No write when it is
-/// what the note has.
-async fn save_cache_validators(vault: &Vault, feed: &Feed, cache: &html2feed::CacheValidators) -> Result<()> {
+/// `ms` scaled by a factor in [0.8, 1.2] chosen by `seed`: the same seed
+/// always gives the same factor, and different seeds spread evenly. Pure.
+pub fn jitter(ms: u64, seed: &[u8]) -> u64 {
+    let digest = Sha256::digest(seed);
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("a SHA-256 digest has 32 bytes"));
+    let factor = 0.8 + 0.4 * (n as f64 / u64::MAX as f64);
+    (ms as f64 * factor) as u64
+}
+
+/// How long a feed waits after `failures` pulls in a row failed: nothing
+/// after one, since outages are often brief, then a day, doubling to at
+/// most 30 days, each jittered by `seed`. Pure.
+pub fn backoff_ms(failures: u64, seed: &[u8]) -> u64 {
+    if failures < 2 {
+        return 0;
+    }
+    let base = DAY_MS.saturating_mul(1 << (failures - 2).min(32)).min(MAX_BACKOFF_MS);
+    jitter(base, seed)
+}
+
+/// The cache validator fields to write when `cache` differs from the
+/// feed's. Pure.
+fn cache_fields(feed: &Feed, cache: &html2feed::CacheValidators) -> Map<String, Json> {
     if *cache == feed.cache_validators {
-        return Ok(());
+        return Map::new();
     }
     let value = |v: &Option<String>| v.as_ref().map_or(Json::Null, |s| json!(s));
-    let fields = [(ETAG, value(&cache.etag)), (LAST_MODIFIED, value(&cache.last_modified))];
-    let put = Put {
-        entity: Some(feed.entity.to_string()),
-        fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
-        ..Default::default()
-    };
+    [(ETAG, value(&cache.etag)), (LAST_MODIFIED, value(&cache.last_modified))]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
+/// The backoff fields to write after a pull of `feed` at `now` succeeded
+/// or failed. A success clears them; a failure counts it and sets when to
+/// try again, seeded by the feed and its count so every device agrees. Pure.
+fn backoff_fields(feed: &Feed, ok: bool, now: u64) -> Map<String, Json> {
+    let mut fields = Map::new();
+    if ok {
+        if feed.failures > 0 || feed.retry_after.is_some() {
+            fields.insert(FAILURES.into(), Json::Null);
+            fields.insert(RETRY_AFTER.into(), Json::Null);
+        }
+    } else {
+        let failures = feed.failures + 1;
+        let delay = backoff_ms(failures, format!("{}:{failures}", feed.entity).as_bytes());
+        fields.insert(FAILURES.into(), json!(failures));
+        fields.insert(RETRY_AFTER.into(), if delay == 0 { Json::Null } else { json!(now + delay) });
+    }
+    fields
+}
+
+/// Write `fields` on the feed note, if there are any.
+async fn write_fields(vault: &Vault, feed: &Feed, fields: Map<String, Json>) -> Result<()> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let put = Put { entity: Some(feed.entity.to_string()), fields, ..Default::default() };
     note::put(vault, put, true).await?;
     Ok(())
 }
@@ -451,9 +517,15 @@ async fn save_cache_validators(vault: &Vault, feed: &Feed, cache: &html2feed::Ca
 /// one slow host does not hold up the others. All are fetched before any is
 /// written: a fetch left unpolled during a long write would keep its request
 /// timer running and could time out. A feed unchanged since its stored
-/// cache validators answers 304 and has no new items.
+/// cache validators answers 304 and has no new items. A feed that keeps
+/// failing is tried less often (see [`backoff_ms`]); one pulled by name is
+/// always tried.
 pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
-    let feeds = feeds(vault, only).await?;
+    let now = vault::now_ms();
+    let (feeds, waiting): (Vec<Feed>, Vec<Feed>) = feeds(vault, only)
+        .await?
+        .into_iter()
+        .partition(|f| only.is_some() || f.retry_after.is_none_or(|t| t <= now));
     // Each fetch owns its URL and options: a borrowing closure here is not
     // general enough for the MCP server's Send bound.
     let jobs: Vec<_> = feeds.iter().map(|f| (f.url.clone(), f.scrape.clone(), f.cache_validators.clone())).collect();
@@ -463,18 +535,22 @@ pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
         .collect()
         .await;
     fetched.sort_by_key(|(i, _)| *i);
-    let mut report = PullReport::default();
+    let mut report = PullReport { waiting: waiting.into_iter().map(|f| f.path).collect(), ..Default::default() };
     for (feed, (_, fetched)) in feeds.into_iter().zip(fetched) {
-        let applied = match fetched {
-            Ok(None) => Ok(Vec::new()),
+        let (applied, mut fields) = match fetched {
+            Ok(None) => (Ok(Vec::new()), Map::new()),
             // The validators are saved only once the items are written, so a
             // later 304 never stands in for items that were not saved.
             Ok(Some((f, _))) => match apply(vault, &feed, drafts(&feed.base(), &f)).await {
-                Ok(items) => save_cache_validators(vault, &feed, &f.source.cache_validators).await.map(|()| items),
-                Err(e) => Err(e),
+                Ok(items) => (Ok(items), cache_fields(&feed, &f.source.cache_validators)),
+                Err(e) => (Err(e), Map::new()),
             },
-            Err(e) => Err(e),
+            Err(e) => (Err(e), Map::new()),
         };
+        fields.extend(backoff_fields(&feed, applied.is_ok(), now));
+        let written = write_fields(vault, &feed, fields).await;
+        // A failed fetch's own error says more than a failed write after it.
+        let applied = applied.and_then(|items| written.map(|()| items));
         match applied {
             Ok(items) if items.is_empty() => {}
             Ok(items) => report.feeds.push(FeedItems {
@@ -547,5 +623,31 @@ mod tests {
     fn default_paths_use_the_url_slug() {
         assert_eq!(default_path("https://news.ycombinator.com/rss").unwrap(), "feeds/news-ycombinator-com-rss.md");
         assert!(default_path("https://").is_err());
+    }
+
+    /// `ms` ± 20%, inclusive.
+    fn within_20_percent(got: u64, ms: u64) -> bool {
+        (ms * 8 / 10..=ms * 12 / 10).contains(&got)
+    }
+
+    #[test]
+    fn jitter_is_a_pure_spread_within_20_percent() {
+        let ms = 1_000_000;
+        let got: Vec<u64> = (0..1000).map(|i| jitter(ms, format!("seed-{i}").as_bytes())).collect();
+        assert!(got.iter().all(|&g| within_20_percent(g, ms)));
+        assert!(got.iter().any(|&g| g < ms) && got.iter().any(|&g| g > ms), "spread both ways");
+        assert_eq!(jitter(ms, b"same"), jitter(ms, b"same"), "same seed, same result");
+        assert_ne!(jitter(ms, b"one"), jitter(ms, b"two"));
+        assert_eq!(jitter(0, b"any"), 0);
+    }
+
+    #[test]
+    fn backoff_waits_from_the_second_failure_doubling_to_30_days() {
+        assert_eq!(backoff_ms(0, b"s"), 0);
+        assert_eq!(backoff_ms(1, b"s"), 0, "one failure is often a blip");
+        assert!(within_20_percent(backoff_ms(2, b"s"), DAY_MS));
+        assert!(within_20_percent(backoff_ms(3, b"s"), 2 * DAY_MS));
+        assert!(within_20_percent(backoff_ms(20, b"s"), MAX_BACKOFF_MS), "capped");
+        assert!(within_20_percent(backoff_ms(u64::MAX, b"s"), MAX_BACKOFF_MS), "no overflow");
     }
 }

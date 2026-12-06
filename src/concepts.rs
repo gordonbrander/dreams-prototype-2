@@ -111,6 +111,8 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
                     attr("dreams.feed/instructions", "text:", "last:", opt, "For the agent that processes the items"),
                     attr("dreams.feed/etag", "text:", "last:", opt, "The ETag at the last pull, sent back so an unchanged feed is skipped"),
                     attr("dreams.feed/last-modified", "text:", "last:", opt, "The Last-Modified at the last pull, sent back so an unchanged feed is skipped"),
+                    attr("dreams.feed/failures", "natural:", "last:", opt, "Pulls in a row that failed"),
+                    attr("dreams.feed/retry-after", "natural:", "last:", opt, "Unix ms before which a pull of every feed skips this one"),
                 ],
             ),
         ),

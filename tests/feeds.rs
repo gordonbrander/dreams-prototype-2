@@ -209,3 +209,58 @@ async fn an_unchanged_feed_answers_304_and_new_options_fetch_it_in_full() {
     feed::pull(&v, None).await.unwrap();
     assert_eq!(not_modified.load(Ordering::SeqCst), 1, "so the next pull fetches in full");
 }
+
+#[tokio::test]
+async fn a_failing_feed_backs_off_and_pulling_it_by_name_still_tries() {
+    let mut dirs = Dirs(vec![]);
+    let v = empty_vault(&mut dirs).await;
+    // Port 9 (discard) on localhost refuses at once: no network needed.
+    let f = feed::add(&v, "http://127.0.0.1:9/dead.xml", &Scrape::default(), None, None, None, None).await.unwrap();
+    let get = || async { feed::feeds(&v, None).await.unwrap().remove(0) };
+
+    let r = feed::pull(&v, None).await.unwrap();
+    assert_eq!((r.errors.len(), r.waiting.len()), (1, 0));
+    let g = get().await;
+    assert_eq!((g.failures, g.retry_after), (1, None), "one failure waits for nothing");
+
+    let before = dreams::vault::now_ms();
+    let r = feed::pull(&v, None).await.unwrap();
+    assert_eq!(r.errors.len(), 1);
+    let g = get().await;
+    assert_eq!(g.failures, 2);
+    let wait = g.retry_after.unwrap() - before;
+    let day = 24 * 60 * 60 * 1000;
+    assert!((day * 8 / 10..=day * 12 / 10 + 60_000).contains(&wait), "about a day: {wait}");
+
+    let r = feed::pull(&v, None).await.unwrap();
+    assert!(r.errors.is_empty(), "skipped, not tried");
+    assert_eq!(r.waiting, std::slice::from_ref(&f.path));
+
+    let r = feed::pull(&v, Some(&f.path)).await.unwrap();
+    assert_eq!(r.errors.len(), 1, "by name, it is tried");
+    assert_eq!(get().await.failures, 3);
+
+    let g = feed::add(&v, "http://127.0.0.1:9/dead.xml", &Scrape::default(), None, None, None, None).await.unwrap();
+    assert_eq!((g.failures, g.retry_after), (0, None), "subscribing again starts over");
+}
+
+#[tokio::test]
+async fn a_feed_that_works_again_forgets_its_failures() {
+    let mut dirs = Dirs(vec![]);
+    let v = empty_vault(&mut dirs).await;
+    let (url, _) = etag_server();
+    let f = feed::add(&v, &url, &Scrape::default(), None, None, None, None).await.unwrap();
+    let far = dreams::vault::now_ms() + 10 * 24 * 60 * 60 * 1000;
+    let put = Put {
+        entity: Some(f.entity.to_string()),
+        fields: [(feed::FAILURES, json!(5)), (feed::RETRY_AFTER, json!(far))].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        ..Default::default()
+    };
+    note::put(&v, put, true).await.unwrap();
+    assert_eq!(feed::pull(&v, None).await.unwrap().waiting, std::slice::from_ref(&f.path));
+
+    let r = feed::pull(&v, Some(&f.path)).await.unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let g = feed::feeds(&v, None).await.unwrap().remove(0);
+    assert_eq!((g.failures, g.retry_after), (0, None));
+}
