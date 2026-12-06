@@ -13,7 +13,7 @@ use serde_json::{Map, Value as Json};
 use crate::diff::{self, Edit};
 use crate::error::{Error, Result};
 use crate::note::{self, CONTENT, PATH, Put, TITLE};
-use crate::runner::{self, Runner};
+use crate::runner;
 use crate::value::to_json;
 use crate::vault::{self, Vault};
 
@@ -160,7 +160,7 @@ pub async fn auto(vault: &Vault, href: &str, the: &str, runner: &str) -> Result<
     let reply = if c.merged.is_some() {
         Reply::default()
     } else {
-        let runner = Runner::load(vault, runner).await?;
+        let runner = runner::load(vault, runner).await?;
         let text = runner::invoke(&runner, &vault.dir, &format!("resolve/{href}"), &merge_prompt(&c)).await?;
         parse_reply(&text)?
     };

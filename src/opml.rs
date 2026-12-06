@@ -113,8 +113,8 @@ pub struct Imported {
 pub async fn import(vault: &Vault, xml: &str) -> Result<Imported> {
     let entries = parse(xml)?;
     let existing = feed::feeds(vault, None).await?;
-    let mut urls: HashSet<String> = existing.iter().map(|f| f.url.clone()).collect();
-    let mut paths: HashSet<String> = existing.into_iter().map(|f| f.path).collect();
+    let mut urls: HashSet<String> = existing.iter().map(|f| f.concept.url.0.clone()).collect();
+    let mut paths: HashSet<String> = existing.into_iter().map(|f| f.path().to_string()).collect();
     let mut out = Imported::default();
     for e in entries {
         let path = match feed::default_path(&e.url) {
@@ -141,7 +141,7 @@ pub async fn export(vault: &Vault) -> Result<String> {
         .map(|f| {
             let mut tags = f.tags;
             tags.sort();
-            Entry { title: f.title, url: f.url, tags }
+            Entry { title: f.concept.title.map(|t| t.0), url: f.concept.url.0, tags }
         })
         .collect();
     Ok(render("Dreams feeds", &entries))

@@ -349,7 +349,7 @@ fn validate(name: &str, schema: &Json, note: &Note, set: &BTreeMap<String, Vec<V
         if values.is_empty() && field["optional"] != true {
             errors.push(FieldError { the: the.into(), message: "required".into() });
         }
-        if let Some(want) = field["as"].as_str()
+        if let Some(want) = field["as"].as_str().map(value::kind)
             && let Some(bad) = values.iter().find(|v| value::type_of(v) != want && !(want == "integer:" && value::type_of(v) == "natural:"))
         {
             errors.push(FieldError { the: the.into(), message: format!("expected {want}, got {}", value::type_of(bad)) });

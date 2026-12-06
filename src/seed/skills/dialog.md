@@ -24,7 +24,7 @@ An **attribute** is a relation plus two things:
 - `as`: the value type. One of `text:`, `entity:`, `boolean:`, `natural:`, `integer:`, `float:`, `bytes:`, `symbol:`, `record:`.
 - `pick`: which values a read returns. See "Picks".
 
-A **concept** is a named set of attributes. An entity matches a concept when it has all the required attributes. Nothing records the type of an entity. For example, an entity with `dreams.task/runner`, `dreams.task/every`, and `dreams.task/prompt` is a task.
+A **concept** is a named set of attributes. An entity matches a concept when it has all the required attributes. Nothing records the type of an entity. For example, an entity with `dreams.note/path`, `dreams.task/runner`, `dreams.task/every`, and `dreams.task/prompt` is a task.
 
 ## Start with describe
 

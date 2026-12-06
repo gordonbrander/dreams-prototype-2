@@ -14,7 +14,7 @@ use crate::daemon;
 use crate::describe;
 use crate::feed;
 use crate::resolve::{self, Reply};
-use crate::runner::{self, Runner};
+use crate::runner;
 use crate::task;
 use crate::error::Error;
 use crate::import::{self, FileResult, Options};
@@ -577,13 +577,14 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 }
                 RunnerCmd::List => {
                     let mut runners = Vec::new();
-                    for a in v.claims(ArtifactSelector::new().the(vault::relation(runner::COMMAND)?)).await? {
-                        let n = note::load(&v, &a.of).await?;
-                        runners.push(match Runner::from_note(&n) {
-                            Ok(r) => json!({"path": r.path, "command": r.command, "timeout": r.timeout, "protected": n.is_protected()}),
-                            Err(e) => json!({"path": n.path(), "error": e.to_string()}),
+                    for r in runner::all(&v).await? {
+                        let protected = note::load(&v, &r.this).await?.is_protected();
+                        runners.push(match r.argv() {
+                            Ok(argv) => json!({"path": r.path.0, "command": argv, "timeout": r.timeout(), "protected": protected}),
+                            Err(e) => json!({"path": r.path.0, "error": e.to_string()}),
                         });
                     }
+                    runners.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
                     print_json(out, &runners)?;
                 }
             }
@@ -611,7 +612,7 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                     let feeds: Vec<Json> = feed::feeds(&v, None)
                         .await?
                         .into_iter()
-                        .map(|f| json!({"path": f.path, "url": f.url, "title": f.title}))
+                        .map(|f| json!({"path": f.path(), "url": f.concept.url.0, "title": f.concept.title.map(|t| t.0)}))
                         .collect();
                     print_json(out, &feeds)?;
                 }
@@ -757,7 +758,7 @@ async fn task_cmd(
                     .tasks
                     .iter()
                     .map(|t| {
-                        let every = t.task.as_ref().map(|x| x.every.clone()).unwrap_or_default();
+                        let every = t.task.as_ref().map(|x| x.every.0.clone()).unwrap_or_default();
                         let status = if t.changed { format!("{} (changed)", t.status) } else { t.status.clone() };
                         vec![t.path.clone(), status, every, t.due.to_string(), t.error.clone().unwrap_or_default()]
                     })

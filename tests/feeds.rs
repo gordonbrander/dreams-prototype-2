@@ -53,6 +53,10 @@ async fn items_are_new_once_deleted_items_stay_deleted_and_vaults_converge() {
     note::delete(&a, new[0].path.as_deref().unwrap(), false).await.unwrap();
     assert!(feed::apply(&a, &fa, drafts.clone()).await.unwrap().is_empty());
     assert!(note::get(&a, new[0].path.as_deref().unwrap()).await.is_err());
+    // Items are members of the FeedItem concept; a deleted one keeps only
+    // its seen marker, with no path, so it is not an item any more.
+    let items = a.members(dialog_query::Query::<dreams::concepts::FeedItem>::default()).await.unwrap();
+    assert_eq!(items.iter().map(|i| i.path.0.clone()).collect::<Vec<_>>(), [new[1].path.clone().unwrap()]);
 
     // Another device pulling the same feed writes the same entities.
     let (b, fb) = vault_with_feed(&mut dirs).await;
@@ -75,17 +79,17 @@ async fn a_feed_note_keeps_its_options_and_subscribing_again_replaces_them() {
         ..Default::default()
     };
     let f = feed::add(&v, "https://example.com/blog", &scrape, None, None, None, Some("Note only launches.".into())).await.unwrap();
-    assert_eq!(f.path, "feeds/example-com-blog.md");
-    let mut include = f.scrape.include.clone();
+    assert_eq!(f.path(), "feeds/example-com-blog.md");
+    let mut include = f.scrape().include.clone();
     include.sort();
     assert_eq!(include, scrape.include);
-    assert_eq!(Scrape { include: scrape.include.clone(), ..f.scrape.clone() }, scrape);
-    assert_eq!(f.instructions.as_deref(), Some("Note only launches."));
+    assert_eq!(Scrape { include: scrape.include.clone(), ..f.scrape().clone() }, scrape);
+    assert_eq!(f.concept.instructions.as_ref().map(|i| i.0.as_str()), Some("Note only launches."));
 
     let narrower = Scrape { exclude: vec!["https://example.com/blog/team/**".into()], ..Default::default() };
     let f = feed::add(&v, "https://example.com/blog", &narrower, None, None, None, None).await.unwrap();
-    assert_eq!(f.scrape, narrower, "options left out are removed");
-    assert_eq!(f.instructions.as_deref(), Some("Note only launches."), "instructions left out are kept");
+    assert_eq!(f.scrape(), narrower, "options left out are removed");
+    assert_eq!(f.concept.instructions.as_ref().map(|i| i.0.as_str()), Some("Note only launches."), "instructions left out are kept");
 }
 
 async fn empty_vault(dirs: &mut Dirs) -> Vault {
@@ -103,7 +107,7 @@ async fn feed_set(v: &Vault) -> Vec<(String, Option<String>, Vec<String>)> {
         .map(|f| {
             let mut tags = f.tags;
             tags.sort();
-            (f.url, f.title, tags)
+            (f.concept.url.0, f.concept.title.map(|t| t.0), tags)
         })
         .collect();
     out.sort();
@@ -198,14 +202,14 @@ async fn an_unchanged_feed_answers_304_and_new_options_fetch_it_in_full() {
     assert!(first.errors.is_empty(), "{:?}", first.errors);
     assert_eq!(first.feeds[0].items.len(), 2);
     let f = feed::feeds(&v, None).await.unwrap().remove(0);
-    assert_eq!(f.cache_validators.etag.as_deref(), Some("\"v1\""), "saved once the items are written");
+    assert_eq!(f.cache_validators().etag.as_deref(), Some("\"v1\""), "saved once the items are written");
 
     let second = feed::pull(&v, None).await.unwrap();
     assert!(second.errors.is_empty() && second.feeds.is_empty(), "a 304 is no items and no error");
     assert_eq!(not_modified.load(Ordering::SeqCst), 1);
 
     let f = feed::add(&v, &url, &Scrape { limit: Some(1), ..Default::default() }, None, None, None, None).await.unwrap();
-    assert!(f.cache_validators.is_empty(), "new options clear the validators");
+    assert!(f.cache_validators().is_empty(), "new options clear the validators");
     feed::pull(&v, None).await.unwrap();
     assert_eq!(not_modified.load(Ordering::SeqCst), 1, "so the next pull fetches in full");
 }
@@ -221,27 +225,27 @@ async fn a_failing_feed_backs_off_and_pulling_it_by_name_still_tries() {
     let r = feed::pull(&v, None).await.unwrap();
     assert_eq!((r.errors.len(), r.waiting.len()), (1, 0));
     let g = get().await;
-    assert_eq!((g.failures, g.retry_after), (1, None), "one failure waits for nothing");
+    assert_eq!((g.failures(), g.retry_after()), (1, None), "one failure waits for nothing");
 
     let before = dreams::vault::now_ms();
     let r = feed::pull(&v, None).await.unwrap();
     assert_eq!(r.errors.len(), 1);
     let g = get().await;
-    assert_eq!(g.failures, 2);
-    let wait = g.retry_after.unwrap() - before;
+    assert_eq!(g.failures(), 2);
+    let wait = g.retry_after().unwrap() - before;
     let day = 24 * 60 * 60 * 1000;
     assert!((day * 8 / 10..=day * 12 / 10 + 60_000).contains(&wait), "about a day: {wait}");
 
     let r = feed::pull(&v, None).await.unwrap();
     assert!(r.errors.is_empty(), "skipped, not tried");
-    assert_eq!(r.waiting, std::slice::from_ref(&f.path));
+    assert_eq!(r.waiting, std::slice::from_ref(&f.path()));
 
-    let r = feed::pull(&v, Some(&f.path)).await.unwrap();
+    let r = feed::pull(&v, Some(f.path())).await.unwrap();
     assert_eq!(r.errors.len(), 1, "by name, it is tried");
-    assert_eq!(get().await.failures, 3);
+    assert_eq!(get().await.failures(), 3);
 
     let g = feed::add(&v, "http://127.0.0.1:9/dead.xml", &Scrape::default(), None, None, None, None).await.unwrap();
-    assert_eq!((g.failures, g.retry_after), (0, None), "subscribing again starts over");
+    assert_eq!((g.failures(), g.retry_after()), (0, None), "subscribing again starts over");
 }
 
 #[tokio::test]
@@ -252,15 +256,15 @@ async fn a_feed_that_works_again_forgets_its_failures() {
     let f = feed::add(&v, &url, &Scrape::default(), None, None, None, None).await.unwrap();
     let far = dreams::vault::now_ms() + 10 * 24 * 60 * 60 * 1000;
     let put = Put {
-        entity: Some(f.entity.to_string()),
+        entity: Some(f.concept.this.to_string()),
         fields: [(feed::FAILURES, json!(5)), (feed::RETRY_AFTER, json!(far))].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         ..Default::default()
     };
     note::put(&v, put, true).await.unwrap();
-    assert_eq!(feed::pull(&v, None).await.unwrap().waiting, std::slice::from_ref(&f.path));
+    assert_eq!(feed::pull(&v, None).await.unwrap().waiting, std::slice::from_ref(&f.path()));
 
-    let r = feed::pull(&v, Some(&f.path)).await.unwrap();
+    let r = feed::pull(&v, Some(f.path())).await.unwrap();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     let g = feed::feeds(&v, None).await.unwrap().remove(0);
-    assert_eq!((g.failures, g.retry_after), (0, None));
+    assert_eq!((g.failures(), g.retry_after()), (0, None));
 }
