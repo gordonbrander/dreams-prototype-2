@@ -21,6 +21,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 
+use dialog_query::Query;
+
+use crate::concepts;
 use crate::error::{Error, Result};
 use crate::notation::{self, MAX_LIMIT};
 use crate::note::{self, Note, Put};
@@ -60,23 +63,20 @@ pub struct Task {
 }
 
 impl Task {
-    pub fn from_note(note: &Note) -> Result<Task> {
-        let path = note.path().unwrap_or_default().to_string();
-        let runner = match note.first(RUNNER) {
-            Some(Value::Entity(e)) => e.clone(),
-            _ => return Err(Error::invalid(format!("{path}: {RUNNER} must name a runner"))),
-        };
-        let every = note.text(EVERY).unwrap_or_default().to_string();
+    /// A task from its concept. The concept checks its fields exist and
+    /// are typed; this checks what a type can't: `every` is a duration.
+    pub fn from_concept(t: concepts::Task) -> Result<Task> {
+        let every = t.every.0;
         Ok(Task {
-            entity: note.entity.clone(),
-            title: note.text(note::TITLE).map(str::to_string),
-            runner,
+            entity: t.this,
+            path: t.path.0,
+            title: t.title.map(|t| t.0),
+            runner: t.runner.0,
             every_secs: parse_duration(&every)?,
             every,
-            prompt: note.text(PROMPT).unwrap_or_default().to_string(),
-            when: note.text(WHEN).map(str::to_string),
-            cwd: note.text(CWD).map(str::to_string),
-            path,
+            prompt: t.prompt.0,
+            when: t.when.map(|w| w.0),
+            cwd: t.cwd.map(|c| c.0),
         })
     }
 
@@ -87,15 +87,10 @@ impl Task {
     }
 }
 
-/// Every task in the vault: notes with a runner. Versions have no path.
+/// Every task in the vault: every member of the Task concept. A deploy's
+/// frozen versions have no path, so they are not tasks.
 pub async fn entities(vault: &Vault) -> Result<Vec<Entity>> {
-    let mut out = Vec::new();
-    for a in vault.claims(ArtifactSelector::new().the(vault::relation(RUNNER)?)).await? {
-        if !out.contains(&a.of) && !vault.values(&a.of, note::PATH).await?.is_empty() {
-            out.push(a.of);
-        }
-    }
-    Ok(out)
+    Ok(vault.members(Query::<concepts::Task>::default()).await?.into_iter().map(|t| t.this).collect())
 }
 
 /// A live task and its runner, and the version they make.
@@ -108,19 +103,14 @@ pub struct Loaded {
 }
 
 pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
-    let note = note::load(vault, entity).await?;
-    if note.facts.is_empty() {
-        return Err(Error::not_found(entity.to_string()));
-    }
-    let task = Task::from_note(&note)?;
-    let runner_note = note::load(vault, &task.runner).await?;
-    let runner = if runner_note.facts.is_empty() {
-        Err(format!("the runner of {} does not exist", task.path))
-    } else {
-        Runner::from_note(&runner_note).map_err(|e| e.to_string())
+    let task = vault.members(Query::<concepts::Task> { this: entity.clone().into(), ..Default::default() }).await?;
+    let task = Task::from_concept(task.into_iter().next().ok_or_else(|| Error::not_found(entity.to_string()))?)?;
+    let runner = match Runner::of(vault, &task.runner).await? {
+        Some(r) => Runner::from_concept(r).map_err(|e| e.to_string()),
+        None => Err(format!("the runner of {} does not exist", task.path)),
     };
     let version = match runner {
-        Ok(_) => Some(make_version(&note, &runner_note)?),
+        Ok(_) => Some(make_version(&note::load(vault, entity).await?, &note::load(vault, &task.runner).await?)?),
         Err(_) => None,
     };
     Ok(Loaded { task, runner, version })
@@ -131,9 +121,13 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
 /// Links a version to the task or runner it freezes.
 pub const SOURCE: &str = "dreams.version/source";
 
-/// What a version copies from its task, besides the runner.
-const TASK_FIELDS: [&str; 4] = [EVERY, PROMPT, WHEN, CWD];
-const RUNNER_FIELDS: [&str; 2] = [runner::COMMAND, runner::TIMEOUT];
+/// The relations a version of `concept` copies from its source: every
+/// field of the version concept but `source`, and for a task, `runner`,
+/// which links the runner's version instead.
+fn frozen(concept: &str) -> Vec<String> {
+    let c = concepts::builtin(concept).expect("a built-in version concept");
+    c["with"].as_object().into_iter().flat_map(|w| w.values()).filter_map(|a| a["the"].as_str()).filter(|the| *the != SOURCE && *the != RUNNER).map(str::to_string).collect()
+}
 
 /// A version's id: the hash of every one of its facts.
 fn version_id(facts: &[(String, Value)]) -> Entity {
@@ -143,7 +137,7 @@ fn version_id(facts: &[(String, Value)]) -> Entity {
 }
 
 /// Freeze the current value of each of `fields` of `note`, plus `extra`.
-fn freeze(note: &Note, fields: &[&str], extra: Option<(&str, Value)>) -> Result<(Entity, Vec<Instruction>)> {
+fn freeze(note: &Note, fields: &[String], extra: Option<(&str, Value)>) -> Result<(Entity, Vec<Instruction>)> {
     let mut facts = vec![(SOURCE.to_string(), Value::Entity(note.entity.clone()))];
     facts.extend(fields.iter().filter_map(|the| note.first(the).map(|v| (the.to_string(), v.clone()))));
     facts.extend(extra.map(|(the, v)| (the.to_string(), v)));
@@ -156,8 +150,8 @@ fn freeze(note: &Note, fields: &[&str], extra: Option<(&str, Value)>) -> Result<
 /// versions. The task version links the runner version, so its id
 /// covers the runner's command too.
 fn make_version(task: &Note, runner: &Note) -> Result<(Entity, Vec<Instruction>)> {
-    let (r, mut changes) = freeze(runner, &RUNNER_FIELDS, None)?;
-    let (t, more) = freeze(task, &TASK_FIELDS, Some((RUNNER, Value::Entity(r))))?;
+    let (r, mut changes) = freeze(runner, &frozen("runner-version"), None)?;
+    let (t, more) = freeze(task, &frozen("task-version"), Some((RUNNER, Value::Entity(r))))?;
     changes.extend(more);
     Ok((t, changes))
 }
@@ -177,17 +171,30 @@ async fn thaw(vault: &Vault, version: &Entity) -> Result<Note> {
 /// entity, path and title, so runs keep its session and receipt folder.
 /// A deleted runner stops the version too.
 async fn load_version(vault: &Vault, version: &Entity, live: &Note) -> Result<(Task, Runner)> {
-    let mut task = Task::from_note(&thaw(vault, version).await?)?;
-    let runner = thaw(vault, &task.runner).await?;
-    if let Some(Value::Entity(source)) = runner.first(SOURCE)
-        && vault.values(source, note::PATH).await?.is_empty()
-    {
+    let altered = || Error::invalid(format!("version {version} is missing or was altered; deploy again"));
+    thaw(vault, version).await?;
+    let v = vault.members(Query::<concepts::TaskVersion> { this: version.clone().into(), ..Default::default() }).await?;
+    let v = v.into_iter().next().ok_or_else(altered)?;
+    let runner = v.runner.0;
+    thaw(vault, &runner).await?;
+    let r = vault.members(Query::<concepts::RunnerVersion> { this: runner.clone().into(), ..Default::default() }).await?;
+    let r = r.into_iter().next().ok_or_else(altered)?;
+    if Runner::of(vault, &r.source.0).await?.is_none() {
         return Err(Error::invalid("its runner was deleted"));
     }
-    task.entity = live.entity.clone();
-    task.path = live.path().unwrap_or_default().to_string();
-    task.title = live.text(note::TITLE).map(str::to_string);
-    Ok((task, Runner::from_note(&runner)?))
+    let every = v.every.0;
+    let task = Task {
+        entity: live.entity.clone(),
+        path: live.path().unwrap_or_default().to_string(),
+        title: live.text(note::TITLE).map(str::to_string),
+        runner: runner.clone(),
+        every_secs: parse_duration(&every)?,
+        every,
+        prompt: v.prompt.0,
+        when: v.when.map(|w| w.0),
+        cwd: v.cwd.map(|c| c.0),
+    };
+    Ok((task, Runner::new(runner, String::new(), &r.command.0, r.timeout.map(|t| t.0))?))
 }
 
 // ---- deploy state (local repository) -----------------------------------
@@ -732,6 +739,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
         content: Some(content),
         tags: Some(vec!["run".into()]),
         fields,
+        concept: Some("run".into()),
         ..Default::default()
     };
     note::put(&agent, receipt, true).await?;
@@ -821,8 +829,8 @@ pub async fn list(vault: &Vault) -> Result<TaskList> {
 pub async fn runs(vault: &Vault, href: &str) -> Result<Vec<Note>> {
     let entity = note::resolve(vault, href).await?;
     let mut out = Vec::new();
-    for run in vault.having(RUN_TASK, Value::Entity(entity)).await? {
-        out.push(note::load(vault, &run).await?);
+    for run in vault.members(Query::<concepts::Run> { task: entity.into(), ..Default::default() }).await? {
+        out.push(note::load(vault, &run.this).await?);
     }
     out.sort_by_key(|n| std::cmp::Reverse(n.path().unwrap_or_default().to_string()));
     Ok(out)

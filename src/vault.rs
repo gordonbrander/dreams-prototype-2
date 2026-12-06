@@ -329,6 +329,12 @@ impl Vault {
         Ok(format!("{:?}", self.vault.revision()))
     }
 
+    /// Every member of a derived concept, e.g. `Query::<Task>::default()`.
+    pub async fn members<Q: Application + 'static>(&self, query: Q) -> Result<Vec<Q::Conclusion>> {
+        self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
+        self.vault.select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))
+    }
+
     /// Run a concept query, with `rule` layered over the vault for this
     /// query only when given (SPEC §8.3).
     pub async fn select(&self, query: ConceptQuery, rule: Option<DeductiveRule>) -> Result<Vec<ConceptConclusion>> {

@@ -6,9 +6,10 @@
 //! the same entities. An item whose key fact exists was seen; deleting an
 //! item keeps its feed and key facts as that marker.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use dialog_artifacts::{ArtifactSelector, Entity, Value};
+use dialog_artifacts::Entity;
 use dialog_repository::schema::EntityExt as _;
 use futures_util::StreamExt as _;
 use schemars::JsonSchema;
@@ -16,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
+use dialog_query::Query;
+
+use crate::concepts;
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
 use crate::note::{self, Note, Put};
@@ -115,21 +119,6 @@ impl Scrape {
         }
     }
 
-    pub fn from_note(note: &Note) -> Scrape {
-        let text = |the| note.text(the).map(str::to_string);
-        Scrape {
-            include: note.texts(INCLUDE),
-            exclude: note.texts(EXCLUDE),
-            item_selector: text(ITEM_SELECTOR),
-            link_selector: text(LINK_SELECTOR),
-            title_selector: text(TITLE_SELECTOR),
-            date_selector: text(DATE_SELECTOR),
-            summary_selector: text(SUMMARY_SELECTOR),
-            limit: note.first(LIMIT).and_then(crate::value::natural).map(|n| n as usize),
-            force_scrape: matches!(note.first(FORCE_SCRAPE), Some(Value::Boolean(true))),
-        }
-    }
-
     /// Every option as a note field. An option left out is null, which
     /// removes it, so subscribing again replaces the options.
     pub fn fields(&self) -> Map<String, Json> {
@@ -170,24 +159,45 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub fn from_note(note: &Note) -> Result<Feed> {
-        let path = note.path().unwrap_or_default().to_string();
-        let url = note.text(URL).ok_or_else(|| Error::invalid(format!("{path} has no {URL}")))?.to_string();
-        Ok(Feed {
-            entity: note.entity.clone(),
-            title: note.text(note::TITLE).map(str::to_string),
-            tags: note.texts(note::TAG),
-            instructions: note.text(INSTRUCTIONS).map(str::to_string),
-            scrape: Scrape::from_note(note),
-            cache_validators: html2feed::CacheValidators {
-                etag: note.text(ETAG).map(str::to_string),
-                last_modified: note.text(LAST_MODIFIED).map(str::to_string),
+    /// A feed from its concept's rows. Dialog gives one row per value of
+    /// each `all:` field (tags, include, exclude), so a feed may come back
+    /// as several rows; every other field is the same in each.
+    fn from_rows(rows: &[concepts::Feed]) -> Feed {
+        let f = &rows[0];
+        let all = |get: fn(&concepts::Feed) -> Option<String>| {
+            let mut out: Vec<String> = Vec::new();
+            for v in rows.iter().filter_map(get) {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+            out
+        };
+        Feed {
+            entity: f.this.clone(),
+            path: f.path.0.clone(),
+            url: f.url.0.clone(),
+            title: f.title.as_ref().map(|t| t.0.clone()),
+            tags: all(|r| r.tag.as_ref().map(|t| t.0.clone())),
+            instructions: f.instructions.as_ref().map(|i| i.0.clone()),
+            scrape: Scrape {
+                include: all(|r| r.include.as_ref().map(|i| i.0.clone())),
+                exclude: all(|r| r.exclude.as_ref().map(|e| e.0.clone())),
+                item_selector: f.item_selector.as_ref().map(|s| s.0.clone()),
+                link_selector: f.link_selector.as_ref().map(|s| s.0.clone()),
+                title_selector: f.title_selector.as_ref().map(|s| s.0.clone()),
+                date_selector: f.date_selector.as_ref().map(|s| s.0.clone()),
+                summary_selector: f.summary_selector.as_ref().map(|s| s.0.clone()),
+                limit: f.limit.as_ref().map(|l| l.0 as usize),
+                force_scrape: f.force_scrape.as_ref().is_some_and(|b| b.0),
             },
-            failures: note.first(FAILURES).and_then(crate::value::natural).unwrap_or(0),
-            retry_after: note.first(RETRY_AFTER).and_then(crate::value::natural),
-            url,
-            path,
-        })
+            cache_validators: html2feed::CacheValidators {
+                etag: f.etag.as_ref().map(|e| e.0.clone()),
+                last_modified: f.last_modified.as_ref().map(|l| l.0.clone()),
+            },
+            failures: f.failures.as_ref().map_or(0, |n| n.0),
+            retry_after: f.retry_after.as_ref().map(|r| r.0),
+        }
     }
 
     /// Where the items go: the feed's path without its extension.
@@ -367,7 +377,7 @@ pub async fn add(
     fields.insert(RETRY_AFTER.into(), Json::Null);
     let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
     let entity = note::put(vault, put, true).await?;
-    Feed::from_note(&note::load(vault, &entity).await?)
+    members(vault, Some(entity)).await?.pop().ok_or_else(|| Error::invalid("the feed was written but is not a feed"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -400,18 +410,33 @@ pub struct PullReport {
     pub waiting: Vec<String>,
 }
 
-/// The feeds to pull: one, or every feed in path order.
-pub async fn feeds(vault: &Vault, only: Option<&str>) -> Result<Vec<Feed>> {
-    let entities: Vec<Entity> = match only {
-        Some(href) => vec![note::resolve(vault, href).await?],
-        None => vault.claims(ArtifactSelector::new().the(vault::relation(URL)?)).await?.into_iter().map(|a| a.of).collect(),
+/// Every member of the Feed concept, or the one `this`, grouped from its rows.
+async fn members(vault: &Vault, this: Option<Entity>) -> Result<Vec<Feed>> {
+    let query = match this {
+        Some(e) => Query::<concepts::Feed> { this: e.into(), ..Default::default() },
+        None => Query::<concepts::Feed>::default(),
     };
-    let mut out = Vec::new();
-    for e in entities {
-        out.push(Feed::from_note(&note::load(vault, &e).await?)?);
+    let mut rows: BTreeMap<String, Vec<concepts::Feed>> = BTreeMap::new();
+    for r in vault.members(query).await? {
+        rows.entry(r.this.to_string()).or_default().push(r);
     }
+    let mut out: Vec<Feed> = rows.values().map(|r| Feed::from_rows(r)).collect();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// The feeds to pull: one, or every feed in path order.
+pub async fn feeds(vault: &Vault, only: Option<&str>) -> Result<Vec<Feed>> {
+    match only {
+        Some(href) => {
+            let feeds = members(vault, Some(note::resolve(vault, href).await?)).await?;
+            if feeds.is_empty() {
+                return Err(Error::invalid(format!("{href} is not a feed")));
+            }
+            Ok(feeds)
+        }
+        None => members(vault, None).await,
+    }
 }
 
 /// The item entity for `key` of `feed`: the same on every device.
@@ -442,6 +467,7 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
             title: d.title.clone(),
             content: d.content.clone(),
             fields,
+            concept: Some("feed-item".into()),
             ..Default::default()
         };
         note::put(vault, put, true).await?;

@@ -106,6 +106,11 @@ async fn an_edit_keeps_the_deployed_version_running() {
         "when": [{"assert": {"concept": "task"}, "where": {"this": {"?": {"name": "t"}}, "path": {"?": {"name": "path"}}}}]});
     let rows = dreams::notation::query(&v, &q, 10).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
+    // Runner versions are not runners either.
+    let runners = dreams::runner::Runner::all(&v).await.unwrap();
+    assert_eq!(runners.iter().map(|r| r.path.0.as_str()).collect::<Vec<_>>(), ["runners/cat.json"]);
+    // Every receipt is a member of the Run concept.
+    assert_eq!(task::runs(&v, "tasks/t.json").await.unwrap().len(), 3);
 
     // A version is read-only over MCP, and an altered one doesn't run.
     let dialog_artifacts::Value::Entity(version) = second else { panic!("an entity") };
@@ -148,4 +153,34 @@ async fn a_when_query_fires_on_new_rows_but_not_on_the_tasks_own_writes() {
     // Someone else's write still does.
     put(&v, "notes/other.md", Some("[[other-missing.md]]"), &[]).await;
     assert_eq!(task::tick(&v).await.unwrap().fired.len(), 1);
+}
+
+#[tokio::test]
+async fn a_task_is_a_member_of_the_task_concept() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    setup(&v, "1h", None).await;
+    // No prompt: the concept requires one, so this is not a task.
+    put(&v, "runners/x.json", None, &[("dreams.runner/command", json!("[\"true\"]"))]).await;
+    put(&v, "tasks/no-prompt.json", None, &[("dreams.task/runner", json!("runners/x.json")), ("dreams.task/every", json!("1h"))]).await;
+    assert_eq!(task::list(&v).await.unwrap().tasks.len(), 1, "no prompt, not a task");
+    let raw = dreams::vault::assert(
+        &note::resolve(&v, "tasks/no-prompt.json").await.unwrap(),
+        "dreams.task/prompt",
+        dialog_artifacts::Value::String("hi".into()),
+        dialog_artifacts::Pick::Last,
+    );
+    v.write_unstamped(vec![raw.unwrap()]).await.unwrap();
+    let paths: Vec<String> = task::list(&v).await.unwrap().tasks.into_iter().map(|t| t.path).collect();
+    assert_eq!(paths, ["tasks/no-prompt.json", "tasks/t.json"], "a prompt makes it a task");
+    // A runner given as text, not an entity: not a task either.
+    put(&v, "tasks/text-runner.json", None, &[("dreams.task/every", json!("1h")), ("dreams.task/prompt", json!("hi"))]).await;
+    let other = dreams::vault::assert(
+        &note::resolve(&v, "tasks/text-runner.json").await.unwrap(),
+        "dreams.task/runner",
+        dialog_artifacts::Value::String("runners/x.json".into()),
+        dialog_artifacts::Pick::Last,
+    );
+    v.write_unstamped(vec![other.unwrap()]).await.unwrap();
+    assert_eq!(task::list(&v).await.unwrap().tasks.len(), 2, "a text runner is not a task");
 }

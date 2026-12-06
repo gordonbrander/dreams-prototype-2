@@ -577,13 +577,14 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 }
                 RunnerCmd::List => {
                     let mut runners = Vec::new();
-                    for a in v.claims(ArtifactSelector::new().the(vault::relation(runner::COMMAND)?)).await? {
-                        let n = note::load(&v, &a.of).await?;
-                        runners.push(match Runner::from_note(&n) {
-                            Ok(r) => json!({"path": r.path, "command": r.command, "timeout": r.timeout, "protected": n.is_protected()}),
-                            Err(e) => json!({"path": n.path(), "error": e.to_string()}),
+                    for r in Runner::all(&v).await? {
+                        let (path, protected) = (r.path.0.clone(), note::load(&v, &r.this).await?.is_protected());
+                        runners.push(match Runner::from_concept(r) {
+                            Ok(r) => json!({"path": r.path, "command": r.command, "timeout": r.timeout, "protected": protected}),
+                            Err(e) => json!({"path": path, "error": e.to_string()}),
                         });
                     }
+                    runners.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
                     print_json(out, &runners)?;
                 }
             }

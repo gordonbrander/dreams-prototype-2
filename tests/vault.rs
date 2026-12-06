@@ -382,3 +382,28 @@ async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back(
     let again: Json = serde_json::from_str(&std::fs::read_to_string(out2.join("recipes/pad-thai.json")).unwrap()).unwrap();
     assert_eq!(again["me.recipe"], exported["me.recipe"]);
 }
+
+#[tokio::test]
+async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
+    let dir = std::env::temp_dir().join(format!("dreams-seeded-{}", uuid::Uuid::now_v7()));
+    let v = dreams::vault::Vault::open(&dir).await.unwrap();
+    dreams::seed::seed(&v).await.unwrap();
+    let skills: Vec<String> = dreams::skill::list(&v).await.unwrap().into_iter().map(|s| s.name).collect();
+    assert!(skills.contains(&"dreams".to_string()) && skills.contains(&"dialog".to_string()), "{skills:?}");
+    let prompts = dreams::prompt::list(&v).await.unwrap();
+    assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.content.is_empty()));
+    // Two notes with one name: the newest serves it.
+    let put = dreams::note::Put {
+        path: Some("skills/dreams-copy.md".into()),
+        content: Some("newer".into()),
+        fields: [("dreams.skill/name", "dreams"), ("dreams.skill/description", "copy")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect(),
+        ..Default::default()
+    };
+    dreams::note::put(&v, put, true).await.unwrap();
+    let s = dreams::skill::find(&v, "skill://dreams/SKILL.md").await.unwrap().unwrap();
+    assert!(s.text.ends_with("newer"), "{}", s.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

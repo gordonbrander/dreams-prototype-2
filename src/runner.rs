@@ -12,8 +12,11 @@ use dialog_artifacts::Entity;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
+use dialog_query::Query;
+
+use crate::concepts;
 use crate::error::{Error, Result};
-use crate::note::{self, Note};
+use crate::note;
 use crate::text::truncate_bytes;
 use crate::vault::Vault;
 
@@ -35,19 +38,37 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn from_note(note: &Note) -> Result<Runner> {
-        let path = note.path().unwrap_or_default().to_string();
+    /// A runner from its fields. The concept checks they exist; this
+    /// checks what a type can't: the command is a JSON argv, the timeout
+    /// a duration.
+    pub fn new(entity: Entity, path: String, command: &str, timeout: Option<String>) -> Result<Runner> {
         let bad = || Error::invalid(format!("runner {path}: {COMMAND} must be a JSON array of strings, not empty"));
-        let command: Vec<String> = serde_json::from_str(note.text(COMMAND).ok_or_else(bad)?).map_err(|_| bad())?;
+        let command: Vec<String> = serde_json::from_str(command).map_err(|_| bad())?;
         if command.is_empty() {
             return Err(bad());
         }
-        let timeout = note.text(TIMEOUT).unwrap_or(DEFAULT_TIMEOUT).to_string();
-        Ok(Runner { entity: note.entity.clone(), path, command, timeout_secs: parse_duration(&timeout)?, timeout })
+        let timeout = timeout.unwrap_or_else(|| DEFAULT_TIMEOUT.into());
+        Ok(Runner { entity, path, command, timeout_secs: parse_duration(&timeout)?, timeout })
+    }
+
+    pub fn from_concept(r: concepts::Runner) -> Result<Runner> {
+        Runner::new(r.this, r.path.0, &r.command.0, r.timeout.map(|t| t.0))
+    }
+
+    /// Every runner in the vault: every member of the Runner concept.
+    pub async fn all(vault: &Vault) -> Result<Vec<concepts::Runner>> {
+        vault.members(Query::<concepts::Runner>::default()).await
+    }
+
+    /// The runner `entity`, when it is one.
+    pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<concepts::Runner>> {
+        Ok(vault.members(Query::<concepts::Runner> { this: entity.clone().into(), ..Default::default() }).await?.pop())
     }
 
     pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
-        Runner::from_note(&note::get(vault, href).await?)
+        let entity = note::resolve(vault, href).await?;
+        let r = Runner::of(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not a runner")))?;
+        Runner::from_concept(r)
     }
 }
 

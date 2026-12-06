@@ -53,6 +53,10 @@ async fn items_are_new_once_deleted_items_stay_deleted_and_vaults_converge() {
     note::delete(&a, new[0].path.as_deref().unwrap(), false).await.unwrap();
     assert!(feed::apply(&a, &fa, drafts.clone()).await.unwrap().is_empty());
     assert!(note::get(&a, new[0].path.as_deref().unwrap()).await.is_err());
+    // Items are members of the FeedItem concept; a deleted one keeps only
+    // its seen marker, with no path, so it is not an item any more.
+    let items = a.members(dialog_query::Query::<dreams::concepts::FeedItem>::default()).await.unwrap();
+    assert_eq!(items.iter().map(|i| i.path.0.clone()).collect::<Vec<_>>(), [new[1].path.clone().unwrap()]);
 
     // Another device pulling the same feed writes the same entities.
     let (b, fb) = vault_with_feed(&mut dirs).await;
