@@ -396,9 +396,9 @@ impl Vault {
     }
 
     /// The vault's head revision, for noticing that something changed.
-    pub async fn head(&self) -> Result<String> {
+    pub async fn head(&self) -> Result<Option<dialog_repository::Revision>> {
         self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
-        Ok(format!("{:?}", self.vault.revision()))
+        Ok(self.vault.revision())
     }
 
     /// Every member of a derived concept, e.g. `Query::<Task>::default()`.
