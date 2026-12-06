@@ -21,7 +21,9 @@ use dialog_storage::resource::Resource as _;
 use dialog_effects::storage::{Directory, Location};
 use dialog_peer::{Allowance, OpenCredential, Peer, Session, SpaceVaultExt as _};
 use dialog_query::{Application, ConceptConclusion, ConceptQuery, DeductiveRule, Environment, EvaluationError, Match, Output as _, Scope, Selection};
-use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, contact};
+use dialog_query::{Query, Term};
+use dialog_repository::schema::{self, DidExt as _};
+use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, Upstream, contact};
 use dialog_storage::provider::storage::{CredentialStore, NativeSpace, Storage};
 use dialog_varsig::Principal as _;
 use futures_util::TryStreamExt as _;
@@ -199,6 +201,65 @@ impl Vault {
         let upstream = remote.branch("main").open().perform(&self.env).await.map_err(Error::dialog)?;
         self.vault.set_upstream(upstream).perform(&self.env).await.map_err(Error::dialog)?;
         Ok(target)
+    }
+
+    /// The remotes this space's `main` syncs with, as Dialog tracks them:
+    /// one per address, by the name `add_remote` gave the contact.
+    pub async fn remotes(&self) -> Result<Vec<Tracked>> {
+        let prefix = format!("{}-", self.space);
+        let mut out = Vec::new();
+        for upstream in self.vault.pulls().iter() {
+            let Upstream::Remote { remote, .. } = upstream else { continue };
+            let label = self.contact_name(remote.peer()).await?;
+            let name = label.strip_prefix(&prefix).unwrap_or(&label).to_string();
+            for address in remote.addresses() {
+                out.push(Tracked { name: name.clone(), location: address_text(address), repository: remote.did().to_string() });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stop syncing with the remote `name`: this space's `main` no longer
+    /// pulls from or pushes to it. `false` when there is no such remote.
+    pub async fn remove_remote(&self, name: &str) -> Result<bool> {
+        let label = format!("{}-{name}", self.space);
+        for upstream in self.vault.pulls().iter() {
+            let Upstream::Remote { remote, branch, .. } = upstream else { continue };
+            if self.contact_name(remote.peer()).await? != label {
+                continue;
+            }
+            let target = remote.branch(branch.as_str()).open().perform(&self.env).await.map_err(Error::dialog)?;
+            self.vault.unset_upstream(target).perform(&self.env).await.map_err(Error::dialog)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The name this device knows a peer by: Dialog's `Contact` record.
+    async fn contact_name(&self, peer: &Entity) -> Result<String> {
+        let state = self.peer.state();
+        state.refresh(&self.env).await.map_err(Error::dialog)?;
+        let query = Query::<schema::Contact> { this: peer.clone().into(), name: Term::var("name") };
+        let rows = state.query().select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))?;
+        Ok(rows.into_iter().next().map(|c| c.name.0).unwrap_or_default())
+    }
+
+    /// The names of the spaces this device keeps, from Dialog's records.
+    pub async fn spaces(&self) -> Result<Vec<String>> {
+        let state = self.peer.state();
+        state.refresh(&self.env).await.map_err(Error::dialog)?;
+        let query = Query::<schema::Space> {
+            this: Term::var("this"),
+            peer: self.peer.did().this().into(),
+            repository: Term::var("repository"),
+            name: Term::var("name"),
+            address: Term::var("address"),
+        };
+        let rows = state.query().select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))?;
+        let mut names: Vec<String> = rows.into_iter().map(|s| s.name.0).collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// Pull the upstream's changes into the vault. `true` when any came.
@@ -475,5 +536,30 @@ impl Backoff {
         tokio::time::sleep(self.wait).await;
         self.wait *= 2;
         branch.refresh(env).await.map_err(Error::dialog)
+    }
+}
+
+/// A remote as Dialog tracks it.
+pub struct Tracked {
+    pub name: String,
+    pub location: String,
+    pub repository: String,
+}
+
+/// An address as a person writes it: a folder, `s3://…`, or `ucan+…`.
+fn address_text(address: &SiteAddress) -> String {
+    match address {
+        SiteAddress::Fs(fs) => match &fs.location().directory {
+            Directory::At(path) => path.clone(),
+            other => format!("{other:?}"),
+        },
+        SiteAddress::S3(a) => format!(
+            "s3://{}?endpoint={}&region={}{}",
+            a.bucket(),
+            a.endpoint().as_str().trim_end_matches('/'),
+            a.region(),
+            if a.path_style() { "&path-style=true" } else { "" }
+        ),
+        SiteAddress::Ucan(u) => format!("ucan+{}", u.endpoint),
     }
 }

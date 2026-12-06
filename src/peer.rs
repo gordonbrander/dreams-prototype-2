@@ -10,24 +10,18 @@
 //!   local space `peer-<petname>`, read-only, pulled from their folder. Notes
 //!   in it are `dreams://<petname>/<path>`.
 //!
-//! Which remotes each space has is recorded in the local repository.
+//! Which remotes each space has is Dialog's own record: the upstreams of
+//! the space's `main` branch.
 
 use std::path::PathBuf;
 
-use dialog_artifacts::{ArtifactSelector, Entity, Instruction, Pick, Value};
-use dialog_repository::schema::EntityExt as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::note::{self, Note};
-use crate::value;
-use crate::vault::{self, Site, Vault, assert};
+use crate::vault::{self, Site, Vault};
 
-const SPACE: &str = "dreams.remote/space";
-const NAME: &str = "dreams.remote/name";
-const LOCATION: &str = "dreams.remote/location";
-const REPOSITORY: &str = "dreams.remote/repository";
 /// The space of the repository this device publishes.
 pub const PUBLIC: &str = "public";
 /// How many times sync pulls again after a push loses a race.
@@ -44,21 +38,18 @@ pub struct Remote {
     pub repository: String,
 }
 
-fn record(space: &str, name: &str) -> Entity {
-    Entity::of(&("dreams.remote", space.to_string(), name.to_string()))
-}
-
-/// Every remote of every space.
+/// Every remote of every space, read from Dialog's own records.
 pub async fn remotes(vault: &Vault) -> Result<Vec<Remote>> {
     let mut out = Vec::new();
-    for a in vault.local_claims(ArtifactSelector::new().the(vault::relation(NAME)?)).await? {
-        let facts = vault.local_claims(ArtifactSelector::new().of(a.of)).await?;
-        let get = |the: &str| {
-            facts.iter().find(|f| f.the.to_string() == the).and_then(|f| value::text(&f.is)).unwrap_or_default().to_string()
-        };
-        out.push(Remote { space: get(SPACE), name: get(NAME), location: get(LOCATION), repository: get(REPOSITORY) });
+    for space in vault.spaces().await? {
+        if space != "vault" && space != PUBLIC && !space.starts_with("peer-") {
+            continue;
+        }
+        for t in vault.view(&space).await?.remotes().await? {
+            out.push(Remote { space: space.clone(), name: t.name, location: t.location, repository: t.repository });
+        }
     }
-    out.sort_by(|a, b| (&a.space, &a.name).cmp(&(&b.space, &b.name)));
+    out.sort_by(|a, b| (&a.space, &a.name, &a.location).cmp(&(&b.space, &b.name, &b.location)));
     Ok(out)
 }
 
@@ -93,27 +84,16 @@ pub async fn add_remote(vault: &Vault, space: &str, name: &str, location: &str, 
     let (site, location) = site(location)?;
     let repository = vault.view(space).await?.add_remote(name, &site, repository).await?;
     let remote = Remote { space: space.into(), name: name.into(), location, repository };
-    let of = record(space, name);
-    let text = |s: &str| Value::String(s.into());
-    vault
-        .write_local(vec![
-            assert(&of, SPACE, text(&remote.space), Pick::Last)?,
-            assert(&of, NAME, text(&remote.name), Pick::Last)?,
-            assert(&of, LOCATION, text(&remote.location), Pick::Last)?,
-            assert(&of, REPOSITORY, text(&remote.repository), Pick::Last)?,
-        ])
-        .await?;
     Ok(remote)
 }
 
-/// Forget a remote.
-// ponytail: Dialog keeps the branch's upstream until another remote replaces it; sync skips forgotten remotes.
+/// Forget a remote: the space no longer syncs with it.
+// ponytail: the Dialog contact (name, address) stays; re-adding a remote of the same repository adds its address beside the old one.
 pub async fn rm_remote(vault: &Vault, space: &str, name: &str) -> Result<()> {
-    let facts = vault.local_claims(ArtifactSelector::new().of(record(space, name))).await?;
-    if facts.is_empty() {
+    if !vault.view(space).await?.remove_remote(name).await? {
         return Err(Error::not_found(format!("remote {name} of {space}")));
     }
-    vault.write_local(facts.into_iter().map(Instruction::Retract).collect()).await
+    Ok(())
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
