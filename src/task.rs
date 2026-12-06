@@ -47,42 +47,22 @@ pub const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
 /// How often a lease is re-read and re-tried when another process races for it.
 const CLAIM_TRIES: u32 = 8;
 
-/// A task's attributes.
-#[derive(Debug, Clone)]
-pub struct Task {
-    pub entity: Entity,
-    pub path: String,
-    pub title: Option<String>,
-    pub runner: Entity,
-    pub every: String,
-    pub every_secs: u64,
-    pub prompt: String,
-    /// The trigger query, as notation text.
-    pub when: Option<String>,
-    pub cwd: Option<String>,
-}
+pub use crate::concepts::Task;
 
+/// What a task's type can't say: `every` is a duration. `check` runs when
+/// a task is loaded, so a task that reaches the scheduler parses.
 impl Task {
-    /// A task from its concept. The concept checks its fields exist and
-    /// are typed; this checks what a type can't: `every` is a duration.
-    pub fn from_concept(t: concepts::Task) -> Result<Task> {
-        let every = t.every.0;
-        Ok(Task {
-            entity: t.this,
-            path: t.path.0,
-            title: t.title.map(|t| t.0),
-            runner: t.runner.0,
-            every_secs: parse_duration(&every)?,
-            every,
-            prompt: t.prompt.0,
-            when: t.when.map(|w| w.0),
-            cwd: t.cwd.map(|c| c.0),
-        })
+    pub fn every_secs(&self) -> Result<u64> {
+        parse_duration(&self.every.0)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.every_secs().map(|_| ())
     }
 
     /// Where its receipts go: `runs/<path without extension>/`.
     pub fn runs_prefix(&self) -> String {
-        let stem = Path::new(&self.path).with_extension("");
+        let stem = Path::new(&self.path.0).with_extension("");
         format!("runs/{}/", stem.to_string_lossy())
     }
 }
@@ -90,7 +70,7 @@ impl Task {
 /// Every task in the vault: every member of the Task concept. A deploy's
 /// frozen versions have no path, so they are not tasks.
 pub async fn entities(vault: &Vault) -> Result<Vec<Entity>> {
-    Ok(vault.members(Query::<concepts::Task>::default()).await?.into_iter().map(|t| t.this).collect())
+    Ok(vault.members(Query::<Task>::default()).await?.into_iter().map(|t| t.this).collect())
 }
 
 /// A live task and its runner, and the version they make.
@@ -103,14 +83,15 @@ pub struct Loaded {
 }
 
 pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
-    let task = vault.members(Query::<concepts::Task> { this: entity.clone().into(), ..Default::default() }).await?;
-    let task = Task::from_concept(task.into_iter().next().ok_or_else(|| Error::not_found(entity.to_string()))?)?;
-    let runner = match Runner::of(vault, &task.runner).await? {
-        Some(r) => Runner::from_concept(r).map_err(|e| e.to_string()),
-        None => Err(format!("the runner of {} does not exist", task.path)),
+    let task = vault.members(Query::<Task> { this: entity.clone().into(), ..Default::default() }).await?;
+    let task = task.into_iter().next().ok_or_else(|| Error::not_found(entity.to_string()))?;
+    task.check()?;
+    let runner = match runner::of(vault, &task.runner.0).await? {
+        Some(r) => r.check().map(|()| r).map_err(|e| e.to_string()),
+        None => Err(format!("the runner of {} does not exist", task.path.0)),
     };
     let version = match runner {
-        Ok(_) => Some(make_version(&note::load(vault, entity).await?, &note::load(vault, &task.runner).await?)?),
+        Ok(_) => Some(make_version(&note::load(vault, entity).await?, &note::load(vault, &task.runner.0).await?)?),
         Err(_) => None,
     };
     Ok(Loaded { task, runner, version })
@@ -167,34 +148,32 @@ async fn thaw(vault: &Vault, version: &Entity) -> Result<Note> {
     Ok(note)
 }
 
-/// The task and runner a version froze. The task keeps the live task's
-/// entity, path and title, so runs keep its session and receipt folder.
-/// A deleted runner stops the version too.
-async fn load_version(vault: &Vault, version: &Entity, live: &Note) -> Result<(Task, Runner)> {
+/// The task and runner a version froze, with the live task's entity, path
+/// and title, so runs keep its session and receipt folder, and the live
+/// runner's. A deleted runner stops the version too.
+async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(Task, Runner)> {
     let altered = || Error::invalid(format!("version {version} is missing or was altered; deploy again"));
     thaw(vault, version).await?;
     let v = vault.members(Query::<concepts::TaskVersion> { this: version.clone().into(), ..Default::default() }).await?;
     let v = v.into_iter().next().ok_or_else(altered)?;
-    let runner = v.runner.0;
-    thaw(vault, &runner).await?;
-    let r = vault.members(Query::<concepts::RunnerVersion> { this: runner.clone().into(), ..Default::default() }).await?;
+    thaw(vault, &v.runner.0).await?;
+    let r = vault.members(Query::<concepts::RunnerVersion> { this: v.runner.0.clone().into(), ..Default::default() }).await?;
     let r = r.into_iter().next().ok_or_else(altered)?;
-    if Runner::of(vault, &r.source.0).await?.is_none() {
-        return Err(Error::invalid("its runner was deleted"));
-    }
-    let every = v.every.0;
+    let source = runner::of(vault, &r.source.0).await?.ok_or_else(|| Error::invalid("its runner was deleted"))?;
     let task = Task {
-        entity: live.entity.clone(),
-        path: live.path().unwrap_or_default().to_string(),
-        title: live.text(note::TITLE).map(str::to_string),
-        runner: runner.clone(),
-        every_secs: parse_duration(&every)?,
-        every,
-        prompt: v.prompt.0,
-        when: v.when.map(|w| w.0),
-        cwd: v.cwd.map(|c| c.0),
+        this: live.this.clone(),
+        path: live.path.clone(),
+        title: live.title.clone(),
+        runner: v.runner,
+        every: v.every,
+        prompt: v.prompt,
+        when: v.when,
+        cwd: v.cwd,
     };
-    Ok((task, Runner::new(runner, String::new(), &r.command.0, r.timeout.map(|t| t.0))?))
+    task.check()?;
+    let runner = Runner { command: r.command, timeout: r.timeout, ..source };
+    runner.check()?;
+    Ok((task, runner))
 }
 
 // ---- deploy state (local repository) -----------------------------------
@@ -373,21 +352,21 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
             continue;
         }
         if let Some(when) = &task.when {
-            notation::parse(&Json::String(when.clone()))?;
+            notation::parse(&Json::String(when.0.clone()))?;
         }
         let now = if changed(current.as_ref(), Some(&version)) { "changed" } else { status(current.as_ref()) };
         out.push(Deploy {
-            path: task.path.clone(),
+            path: task.path.0,
             entity: entity.to_string(),
             now: now.into(),
             version,
-            runner: runner.path,
-            command: runner.command,
-            every: task.every,
-            when: task.when,
-            prompt: task.prompt,
-            cwd: task.cwd,
-            timeout: runner.timeout,
+            command: runner.argv()?,
+            timeout: runner.timeout().to_string(),
+            runner: runner.path.0,
+            every: task.every.0,
+            when: task.when.map(|w| w.0),
+            prompt: task.prompt.0,
+            cwd: task.cwd.map(|c| c.0),
         });
     }
     Ok(out)
@@ -539,9 +518,10 @@ pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evalua
     // A deployed task runs its version; any other runs as it is now.
     let (run, version, stored) = match &deployed {
         Some(v) => {
-            let run = match value::entity(v) {
-                Ok(e) => load_version(vault, &e, &note).await,
-                Err(e) => Err(e),
+            let run = match (value::entity(v), &live) {
+                (Ok(e), Ok(l)) => load_version(vault, &e, &l.task).await,
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(Error::invalid(e.to_string())),
             };
             (run.map_err(|e| e.to_string()), v.clone(), true)
         }
@@ -564,9 +544,9 @@ pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evalua
     if let (Some(s), Some(task)) = (&state, &task) {
         running = s.lease_until > now;
         let since = if s.last_run > 0 { s.last_run } else { s.enabled_at };
-        time_due = now.saturating_sub(since) >= task.every_secs * 1000;
+        time_due = now.saturating_sub(since) >= task.every_secs()? * 1000;
         let mut changed = true;
-        if let Some(when) = &task.when
+        if let Some(when) = task.when.as_ref().map(|w| w.0.as_str())
             && status == "deployed"
             && error.is_none()
             && (time_due || s.requested)
@@ -616,7 +596,7 @@ pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evalua
 /// with `when`, the rows that changed.
 pub fn prompt_text(eval: &Evaluation) -> String {
     let Some(task) = &eval.task else { return String::new() };
-    let mut text = task.prompt.clone();
+    let mut text = task.prompt.0.clone();
     if task.when.is_none() {
         return text;
     }
@@ -650,9 +630,9 @@ pub struct Fired {
 /// it anyway. A task with no state gets a disabled one, so a manual run of
 /// a dormant task does not start its schedule.
 async fn claim(vault: &Vault, eval: &Evaluation, task: &Task, now: u64, force: bool) -> Result<Option<Pending>> {
-    let lease = eval.runner.as_ref().map_or(0, |r| r.timeout_secs) * 1000 + 60_000;
+    let lease = eval.runner.as_ref().map_or(Ok(0), Runner::timeout_secs)? * 1000 + 60_000;
     for _ in 0..CLAIM_TRIES {
-        let current = state(vault, &task.entity).await?;
+        let current = state(vault, &task.this).await?;
         let mut s = current.clone().unwrap_or(State { enabled_at: now, ..Default::default() });
         let seen = eval.state.as_ref().map_or(0, |s| s.last_run);
         if !force && (s.lease_until > now || s.last_run != seen) {
@@ -666,7 +646,7 @@ async fn claim(vault: &Vault, eval: &Evaluation, task: &Task, now: u64, force: b
         s.lease_until = now + lease;
         s.requested = false;
         s.pending = Some(pending.clone());
-        if vault.swap_local(state_changes(&task.entity, &s)?).await? {
+        if vault.swap_local(state_changes(&task.this, &s)?).await? {
             return Ok(Some(pending));
         }
     }
@@ -697,23 +677,26 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     // A task not deployed here runs as it is now: store that version, so
     // the receipt can link it.
     if !eval.stored
-        && let Ok(Loaded { version: Some((v, facts)), .. }) = load(vault, &task.entity).await
+        && let Ok(Loaded { version: Some((v, facts)), .. }) = load(vault, &task.this).await
         && v.to_string() == eval.version
     {
         vault.write_unstamped(facts).await?;
     }
     // The run writes as the task's own session, so its writes don't wake it.
-    let context = task.entity.to_string();
+    let context = task.this.to_string();
     let agent = Vault::open_as(&vault.dir, &context).await?;
-    let ctx = Context::new(&vault.dir, &task.path, &pending.run, &context)?;
-    let cwd = runner::work_dir(&vault.dir, task.cwd.as_deref());
+    let ctx = Context::new(&vault.dir, &task.path.0, &pending.run, &context)?;
+    let cwd = runner::work_dir(&vault.dir, task.cwd.as_ref().map(|c| c.0.as_str()));
     let (outcome, timeout) = match (&eval.runner, std::fs::create_dir_all(&cwd)) {
         (None, _) => (Outcome::failed(eval.error.clone().unwrap_or_default()), Duration::ZERO),
         (Some(_), Err(e)) => (Outcome::failed(format!("creating {}: {e}", cwd.display())), Duration::ZERO),
-        (Some(r), Ok(())) => {
-            let timeout = Duration::from_secs(r.timeout_secs);
-            (runner::spawn(&ctx.resolve(&r.command), &ctx.env(), &cwd, &prompt_text(eval), timeout).await, timeout)
-        }
+        (Some(r), Ok(())) => match (r.timeout_secs(), r.argv()) {
+            (Ok(secs), Ok(argv)) => {
+                let timeout = Duration::from_secs(secs);
+                (runner::spawn(&ctx.resolve(&argv), &ctx.env(), &cwd, &prompt_text(eval), timeout).await, timeout)
+            }
+            (Err(e), _) | (_, Err(e)) => (Outcome::failed(e.to_string()), Duration::ZERO),
+        },
     };
     let (content, cut) = truncate_bytes(&runner::last_message(&ctx.out, &outcome.stdout), MAX_CONTENT_BYTES);
     ctx.clean();
@@ -723,7 +706,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     }
     let error = (!errors.is_empty()).then(|| errors.join("; "));
     let mut fields = Map::new();
-    fields.insert(RUN_TASK.into(), json!(task.entity.to_string()));
+    fields.insert(RUN_TASK.into(), json!(task.this.to_string()));
     if !eval.version.is_empty() {
         fields.insert(RUN_VERSION.into(), json!(eval.version));
     }
@@ -735,7 +718,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     fields.insert(note::PROTECTED.into(), json!(true));
     let receipt = Put {
         path: Some(pending.run.clone()),
-        title: Some(format!("{} run", task.title.as_deref().unwrap_or(&task.path))),
+        title: Some(format!("{} run", task.title.as_ref().map_or(&task.path.0, |t| &t.0))),
         content: Some(content),
         tags: Some(vec!["run".into()]),
         fields,
@@ -743,8 +726,8 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
         ..Default::default()
     };
     note::put(&agent, receipt, true).await?;
-    settle(vault, &task.entity, &pending, Some(agent.session())).await?;
-    Ok(Some(Fired { task: task.path.clone(), run: pending.run, exit_code: outcome.exit_code, error }))
+    settle(vault, &task.this, &pending, Some(agent.session())).await?;
+    Ok(Some(Fired { task: task.path.0.clone(), run: pending.run, exit_code: outcome.exit_code, error }))
 }
 
 /// Finish runs whose receipt was written before a crash: the next tick

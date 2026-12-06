@@ -107,7 +107,7 @@ async fn an_edit_keeps_the_deployed_version_running() {
     let rows = dreams::notation::query(&v, &q, 10).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     // Runner versions are not runners either.
-    let runners = dreams::runner::Runner::all(&v).await.unwrap();
+    let runners = dreams::runner::all(&v).await.unwrap();
     assert_eq!(runners.iter().map(|r| r.path.0.as_str()).collect::<Vec<_>>(), ["runners/cat.json"]);
     // Every receipt is a member of the Run concept.
     assert_eq!(task::runs(&v, "tasks/t.json").await.unwrap().len(), 3);

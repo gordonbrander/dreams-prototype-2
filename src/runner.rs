@@ -14,7 +14,6 @@ use tokio::io::AsyncWriteExt;
 
 use dialog_query::Query;
 
-use crate::concepts;
 use crate::error::{Error, Result};
 use crate::note;
 use crate::text::truncate_bytes;
@@ -27,49 +26,53 @@ pub const DEFAULT_TIMEOUT: &str = "10m";
 pub const DEFAULT_CWD: &str = "workspace";
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct Runner {
-    pub entity: Entity,
-    pub path: String,
-    /// The program and its arguments, before tokens are replaced.
-    pub command: Vec<String>,
-    pub timeout: String,
-    pub timeout_secs: u64,
-}
+pub use crate::concepts::Runner;
 
+/// What a runner's type can't say: its command is a JSON argv, its timeout
+/// a duration. `check` runs when a runner is loaded, so a runner that
+/// reaches `fire` or `invoke` parses.
 impl Runner {
-    /// A runner from its fields. The concept checks they exist; this
-    /// checks what a type can't: the command is a JSON argv, the timeout
-    /// a duration.
-    pub fn new(entity: Entity, path: String, command: &str, timeout: Option<String>) -> Result<Runner> {
-        let bad = || Error::invalid(format!("runner {path}: {COMMAND} must be a JSON array of strings, not empty"));
-        let command: Vec<String> = serde_json::from_str(command).map_err(|_| bad())?;
-        if command.is_empty() {
+    /// The program and its arguments, before tokens are replaced.
+    pub fn argv(&self) -> Result<Vec<String>> {
+        let bad = || Error::invalid(format!("runner {}: {COMMAND} must be a JSON array of strings, not empty", self.path.0));
+        let argv: Vec<String> = serde_json::from_str(&self.command.0).map_err(|_| bad())?;
+        if argv.is_empty() {
             return Err(bad());
         }
-        let timeout = timeout.unwrap_or_else(|| DEFAULT_TIMEOUT.into());
-        Ok(Runner { entity, path, command, timeout_secs: parse_duration(&timeout)?, timeout })
+        Ok(argv)
     }
 
-    pub fn from_concept(r: concepts::Runner) -> Result<Runner> {
-        Runner::new(r.this, r.path.0, &r.command.0, r.timeout.map(|t| t.0))
+    pub fn timeout(&self) -> &str {
+        self.timeout.as_ref().map_or(DEFAULT_TIMEOUT, |t| t.0.as_str())
     }
 
-    /// Every runner in the vault: every member of the Runner concept.
-    pub async fn all(vault: &Vault) -> Result<Vec<concepts::Runner>> {
-        vault.members(Query::<concepts::Runner>::default()).await
+    pub fn timeout_secs(&self) -> Result<u64> {
+        parse_duration(self.timeout())
     }
 
-    /// The runner `entity`, when it is one.
-    pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<concepts::Runner>> {
-        Ok(vault.members(Query::<concepts::Runner> { this: entity.clone().into(), ..Default::default() }).await?.pop())
+    pub fn check(&self) -> Result<()> {
+        self.argv()?;
+        self.timeout_secs()?;
+        Ok(())
     }
+}
 
-    pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
-        let entity = note::resolve(vault, href).await?;
-        let r = Runner::of(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not a runner")))?;
-        Runner::from_concept(r)
-    }
+/// Every runner in the vault: every member of the Runner concept.
+pub async fn all(vault: &Vault) -> Result<Vec<Runner>> {
+    vault.members(Query::<Runner>::default()).await
+}
+
+/// The runner `entity`, when it is one.
+pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Runner>> {
+    Ok(vault.members(Query::<Runner> { this: entity.clone().into(), ..Default::default() }).await?.pop())
+}
+
+/// The runner at `href`, checked.
+pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
+    let entity = note::resolve(vault, href).await?;
+    let r = of(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not a runner")))?;
+    r.check()?;
+    Ok(r)
 }
 
 /// `30s`, `15m`, `2h`, `1d`, `1w` to seconds. Zero is an error.
@@ -276,13 +279,13 @@ pub async fn invoke(runner: &Runner, vault: &Path, name: &str, prompt: &str) -> 
     let ctx = Context::new(vault, name, "", name)?;
     let cwd = work_dir(vault, None);
     std::fs::create_dir_all(&cwd)?;
-    let timeout = Duration::from_secs(runner.timeout_secs);
-    let outcome = spawn(&ctx.resolve(&runner.command), &ctx.env(), &cwd, prompt, timeout).await;
+    let timeout = Duration::from_secs(runner.timeout_secs()?);
+    let outcome = spawn(&ctx.resolve(&runner.argv()?), &ctx.env(), &cwd, prompt, timeout).await;
     let message = last_message(&ctx.out, &outcome.stdout);
     ctx.clean();
     let errors = outcome.failures(timeout);
     if !errors.is_empty() {
-        return Err(Error::Runner { message: format!("{}: {}", runner.path, errors.join("; ")) });
+        return Err(Error::Runner { message: format!("{}: {}", runner.path.0, errors.join("; ")) });
     }
     Ok(String::from_utf8_lossy(&message).into_owned())
 }

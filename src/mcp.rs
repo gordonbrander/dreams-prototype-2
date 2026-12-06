@@ -652,7 +652,7 @@ impl Server {
     /// What a listen stream compares between polls: each prompt's name and
     /// description.
     async fn prompt_snapshot(&self) -> Result<Vec<String>, Error> {
-        Ok(prompt::list(&self.vault).await?.into_iter().map(|p| format!("{}\n{}", p.name, p.description)).collect())
+        Ok(prompt::list(&self.vault).await?.into_iter().map(|p| format!("{}\n{}", p.name.0, p.description.0)).collect())
     }
 }
 
@@ -721,10 +721,10 @@ impl ServerHandler for Server {
             .map_err(to_mcp)?
             .into_iter()
             .map(|s| {
-                Resource::new(s.uri, s.name)
-                    .with_description(s.description)
+                Resource::new(s.uri(), s.name.0.clone())
+                    .with_description(s.description.0.clone())
                     .with_mime_type("text/markdown")
-                    .with_size(s.text.len() as u64)
+                    .with_size(s.text().len() as u64)
             })
             .collect();
         Ok(ListResourcesResult::with_all_items(resources).with_ttl_ms(0).with_cache_scope(CacheScope::Private))
@@ -737,7 +737,7 @@ impl ServerHandler for Server {
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri;
         let text = if uri.starts_with("skill://") {
-            self.skill(&uri).await?.text
+            self.skill(&uri).await?.text()
         } else {
             return Err(McpError::resource_not_found(format!("no resource at {uri}"), None));
         };
@@ -783,7 +783,7 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
         let prompts = prompt::list(&self.vault).await.map_err(to_mcp)?;
-        let prompts = prompts.into_iter().map(|p| Prompt::new(p.name, Some(p.description), None)).collect();
+        let prompts = prompts.into_iter().map(|p| Prompt::new(p.name.0, Some(p.description.0), None)).collect();
         Ok(ListPromptsResult::with_all_items(prompts).with_ttl_ms(0).with_cache_scope(CacheScope::Private))
     }
 
@@ -796,7 +796,7 @@ impl ServerHandler for Server {
             .await
             .map_err(to_mcp)?
             .ok_or_else(|| McpError::invalid_params(format!("no prompt named {}", request.name), None))?;
-        Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, p.content)]).with_description(p.description).into())
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, p.content.0)]).with_description(p.description.0).into())
     }
 
     /// Accept only the stateless 2026-07-28 protocol.

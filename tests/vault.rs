@@ -388,10 +388,10 @@ async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
     let dir = std::env::temp_dir().join(format!("dreams-seeded-{}", uuid::Uuid::now_v7()));
     let v = dreams::vault::Vault::open(&dir).await.unwrap();
     dreams::seed::seed(&v).await.unwrap();
-    let skills: Vec<String> = dreams::skill::list(&v).await.unwrap().into_iter().map(|s| s.name).collect();
+    let skills: Vec<String> = dreams::skill::list(&v).await.unwrap().into_iter().map(|s| s.name.0).collect();
     assert!(skills.contains(&"dreams".to_string()) && skills.contains(&"dialog".to_string()), "{skills:?}");
     let prompts = dreams::prompt::list(&v).await.unwrap();
-    assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.content.is_empty()));
+    assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.content.0.is_empty()));
     // Two notes with one name: the newest serves it.
     let put = dreams::note::Put {
         path: Some("skills/dreams-copy.md".into()),
@@ -404,6 +404,6 @@ async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
     };
     dreams::note::put(&v, put, true).await.unwrap();
     let s = dreams::skill::find(&v, "skill://dreams/SKILL.md").await.unwrap().unwrap();
-    assert!(s.text.ends_with("newer"), "{}", s.text);
+    assert!(s.text().ends_with("newer"), "{}", s.text());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -10,7 +10,6 @@ use dialog_query::Query;
 use serde_json::{Value, json};
 use serde_yaml_ng::{Mapping, Value as Yaml};
 
-use crate::concepts;
 use crate::error::Result;
 use crate::hash::sha256_hex;
 use crate::vault::Vault;
@@ -18,38 +17,31 @@ use crate::vault::Vault;
 /// The MCP extension identifier.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/skills";
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Skill {
-    /// `skill://<name>/SKILL.md`
-    pub uri: String,
-    pub name: String,
-    pub description: String,
-    /// The rendered SKILL.md.
-    pub text: String,
-}
+pub use crate::concepts::Skill;
 
 impl Skill {
-    fn from_concept(s: concepts::Skill) -> Skill {
-        let (name, description) = (s.name.0, s.description.0);
+    /// `skill://<name>/SKILL.md`
+    pub fn uri(&self) -> String {
+        format!("skill://{}/SKILL.md", self.name.0)
+    }
+
+    /// The rendered SKILL.md: frontmatter, then the note's content.
+    pub fn text(&self) -> String {
         let mut fm = Mapping::new();
-        fm.insert(Yaml::String("name".into()), Yaml::String(name.clone()));
-        fm.insert(Yaml::String("description".into()), Yaml::String(description.clone()));
+        fm.insert(Yaml::String("name".into()), Yaml::String(self.name.0.clone()));
+        fm.insert(Yaml::String("description".into()), Yaml::String(self.description.0.clone()));
         let yaml = serde_yaml_ng::to_string(&fm).expect("a mapping serializes");
-        Skill {
-            uri: format!("skill://{name}/SKILL.md"),
-            text: format!("---\n{yaml}---\n{}", s.content.map(|c| c.0).unwrap_or_default()),
-            name,
-            description,
-        }
+        format!("---\n{yaml}---\n{}", self.content.as_ref().map_or("", |c| c.0.as_str()))
     }
 
     /// The extension's Skill object: its SKILL.md as the one resource.
     pub fn entry(&self) -> Value {
-        let digest = sha256_hex(self.text.as_bytes());
+        let (uri, text) = (self.uri(), self.text());
+        let digest = sha256_hex(text.as_bytes());
         json!({
-            "uri": self.uri,
-            "frontmatter": {"name": self.name, "description": self.description},
-            "resources": [{"uri": self.uri, "digest": format!("sha256:{digest}"), "size": self.text.len()}],
+            "uri": uri,
+            "frontmatter": {"name": self.name.0, "description": self.description.0},
+            "resources": [{"uri": uri, "digest": format!("sha256:{digest}"), "size": text.len()}],
         })
     }
 }
@@ -65,11 +57,11 @@ pub fn newest_per_name<T>(mut items: Vec<T>, name: fn(&T) -> &str, updated: fn(&
 
 /// Every member of the Skill concept, one per name.
 pub async fn list(vault: &Vault) -> Result<Vec<Skill>> {
-    let skills = vault.members(Query::<concepts::Skill>::default()).await?;
-    Ok(newest_per_name(skills, |s| &s.name.0, |s| s.updated.as_ref().map(|u| u.0)).into_iter().map(Skill::from_concept).collect())
+    let skills = vault.members(Query::<Skill>::default()).await?;
+    Ok(newest_per_name(skills, |s| &s.name.0, |s| s.updated.as_ref().map(|u| u.0)))
 }
 
 /// The skill whose SKILL.md is at `uri`.
 pub async fn find(vault: &Vault, uri: &str) -> Result<Option<Skill>> {
-    Ok(list(vault).await?.into_iter().find(|s| s.uri == uri))
+    Ok(list(vault).await?.into_iter().find(|s| s.uri() == uri))
 }
