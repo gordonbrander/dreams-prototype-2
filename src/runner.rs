@@ -12,43 +12,38 @@ use dialog_artifacts::Entity;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
+use dialog_query::Query;
+
 use crate::error::{Error, Result};
-use crate::note::{self, Note};
+use crate::note;
 use crate::text::truncate_bytes;
 use crate::vault::Vault;
 
 pub const COMMAND: &str = "dreams.runner/command";
 pub const TIMEOUT: &str = "dreams.runner/timeout";
-pub const DEFAULT_TIMEOUT: &str = "10m";
 /// The folder an agent runs in when its task names none.
 pub const DEFAULT_CWD: &str = "workspace";
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct Runner {
-    pub entity: Entity,
-    pub path: String,
-    /// The program and its arguments, before tokens are replaced.
-    pub command: Vec<String>,
-    pub timeout: String,
-    pub timeout_secs: u64,
+pub use crate::concepts::Runner;
+pub use crate::concepts::runner::DEFAULT_TIMEOUT;
+
+/// Every runner in the vault: every member of the Runner concept.
+pub async fn all(vault: &Vault) -> Result<Vec<Runner>> {
+    vault.members(Query::<Runner>::default()).await
 }
 
-impl Runner {
-    pub fn from_note(note: &Note) -> Result<Runner> {
-        let path = note.path().unwrap_or_default().to_string();
-        let bad = || Error::invalid(format!("runner {path}: {COMMAND} must be a JSON array of strings, not empty"));
-        let command: Vec<String> = serde_json::from_str(note.text(COMMAND).ok_or_else(bad)?).map_err(|_| bad())?;
-        if command.is_empty() {
-            return Err(bad());
-        }
-        let timeout = note.text(TIMEOUT).unwrap_or(DEFAULT_TIMEOUT).to_string();
-        Ok(Runner { entity: note.entity.clone(), path, command, timeout_secs: parse_duration(&timeout)?, timeout })
-    }
+/// The runner `entity`, when it is one.
+pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Runner>> {
+    Ok(vault.members(Query::<Runner> { this: entity.clone().into(), ..Default::default() }).await?.pop())
+}
 
-    pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
-        Runner::from_note(&note::get(vault, href).await?)
-    }
+/// The runner at `href`, checked.
+pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
+    let entity = note::resolve(vault, href).await?;
+    let r = of(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not a runner")))?;
+    r.check()?;
+    Ok(r)
 }
 
 /// `30s`, `15m`, `2h`, `1d`, `1w` to seconds. Zero is an error.
@@ -255,13 +250,13 @@ pub async fn invoke(runner: &Runner, vault: &Path, name: &str, prompt: &str) -> 
     let ctx = Context::new(vault, name, "", name)?;
     let cwd = work_dir(vault, None);
     std::fs::create_dir_all(&cwd)?;
-    let timeout = Duration::from_secs(runner.timeout_secs);
-    let outcome = spawn(&ctx.resolve(&runner.command), &ctx.env(), &cwd, prompt, timeout).await;
+    let timeout = Duration::from_secs(runner.timeout_secs()?);
+    let outcome = spawn(&ctx.resolve(&runner.argv()?), &ctx.env(), &cwd, prompt, timeout).await;
     let message = last_message(&ctx.out, &outcome.stdout);
     ctx.clean();
     let errors = outcome.failures(timeout);
     if !errors.is_empty() {
-        return Err(Error::Runner { message: format!("{}: {}", runner.path, errors.join("; ")) });
+        return Err(Error::Runner { message: format!("{}: {}", runner.path.0, errors.join("; ")) });
     }
     Ok(String::from_utf8_lossy(&message).into_owned())
 }

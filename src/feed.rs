@@ -6,9 +6,10 @@
 //! the same entities. An item whose key fact exists was seen; deleting an
 //! item keeps its feed and key facts as that marker.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use dialog_artifacts::{ArtifactSelector, Entity, Value};
+use dialog_artifacts::Entity;
 use dialog_repository::schema::EntityExt as _;
 use futures_util::StreamExt as _;
 use schemars::JsonSchema;
@@ -16,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 
+use dialog_query::Query;
+
+use crate::concepts;
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
 use crate::note::{self, Note, Put};
@@ -115,21 +119,6 @@ impl Scrape {
         }
     }
 
-    pub fn from_note(note: &Note) -> Scrape {
-        let text = |the| note.text(the).map(str::to_string);
-        Scrape {
-            include: note.texts(INCLUDE),
-            exclude: note.texts(EXCLUDE),
-            item_selector: text(ITEM_SELECTOR),
-            link_selector: text(LINK_SELECTOR),
-            title_selector: text(TITLE_SELECTOR),
-            date_selector: text(DATE_SELECTOR),
-            summary_selector: text(SUMMARY_SELECTOR),
-            limit: note.first(LIMIT).and_then(crate::value::natural).map(|n| n as usize),
-            force_scrape: matches!(note.first(FORCE_SCRAPE), Some(Value::Boolean(true))),
-        }
-    }
-
     /// Every option as a note field. An option left out is null, which
     /// removes it, so subscribing again replaces the options.
     pub fn fields(&self) -> Map<String, Json> {
@@ -152,47 +141,79 @@ impl Scrape {
     }
 }
 
+/// A feed: its concept, with every value of its `all:` fields. Dialog
+/// gives one row per value of each `all:` field, so `concept.tag`,
+/// `concept.include` and `concept.exclude` hold one value of many; read
+/// `tags`, `include` and `exclude` instead.
 #[derive(Debug, Clone)]
 pub struct Feed {
-    pub entity: Entity,
-    pub path: String,
-    pub url: String,
-    pub title: Option<String>,
+    pub concept: concepts::Feed,
     pub tags: Vec<String>,
-    pub instructions: Option<String>,
-    pub scrape: Scrape,
-    /// Sent with the next pull: an unchanged feed answers 304 and is skipped.
-    pub cache_validators: html2feed::CacheValidators,
-    /// Pulls in a row that failed.
-    pub failures: u64,
-    /// Unix ms before which a pull of every feed skips this one.
-    pub retry_after: Option<u64>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
 }
 
 impl Feed {
-    pub fn from_note(note: &Note) -> Result<Feed> {
-        let path = note.path().unwrap_or_default().to_string();
-        let url = note.text(URL).ok_or_else(|| Error::invalid(format!("{path} has no {URL}")))?.to_string();
-        Ok(Feed {
-            entity: note.entity.clone(),
-            title: note.text(note::TITLE).map(str::to_string),
-            tags: note.texts(note::TAG),
-            instructions: note.text(INSTRUCTIONS).map(str::to_string),
-            scrape: Scrape::from_note(note),
-            cache_validators: html2feed::CacheValidators {
-                etag: note.text(ETAG).map(str::to_string),
-                last_modified: note.text(LAST_MODIFIED).map(str::to_string),
-            },
-            failures: note.first(FAILURES).and_then(crate::value::natural).unwrap_or(0),
-            retry_after: note.first(RETRY_AFTER).and_then(crate::value::natural),
-            url,
-            path,
-        })
+    /// A feed from its concept's rows: every other field is the same in each.
+    fn from_rows(rows: &[concepts::Feed]) -> Feed {
+        let all = |get: fn(&concepts::Feed) -> Option<String>| {
+            let mut out: Vec<String> = Vec::new();
+            for v in rows.iter().filter_map(get) {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+            out
+        };
+        Feed {
+            tags: all(|r| r.tag.as_ref().map(|t| t.0.clone())),
+            include: all(|r| r.include.as_ref().map(|i| i.0.clone())),
+            exclude: all(|r| r.exclude.as_ref().map(|e| e.0.clone())),
+            concept: rows[0].clone(),
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.concept.path.0
+    }
+
+    /// How to scrape it, as `feed add` takes and html2feed reads it.
+    pub fn scrape(&self) -> Scrape {
+        let f = &self.concept;
+        Scrape {
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            item_selector: f.item_selector.as_ref().map(|s| s.0.clone()),
+            link_selector: f.link_selector.as_ref().map(|s| s.0.clone()),
+            title_selector: f.title_selector.as_ref().map(|s| s.0.clone()),
+            date_selector: f.date_selector.as_ref().map(|s| s.0.clone()),
+            summary_selector: f.summary_selector.as_ref().map(|s| s.0.clone()),
+            limit: f.limit.as_ref().map(|l| l.0 as usize),
+            force_scrape: f.force_scrape.as_ref().is_some_and(|b| b.0),
+        }
+    }
+
+    /// Sent with the next pull: an unchanged feed answers 304 and is skipped.
+    pub fn cache_validators(&self) -> html2feed::CacheValidators {
+        html2feed::CacheValidators {
+            etag: self.concept.etag.as_ref().map(|e| e.0.clone()),
+            last_modified: self.concept.last_modified.as_ref().map(|l| l.0.clone()),
+        }
+    }
+
+    /// Pulls in a row that failed.
+    pub fn failures(&self) -> u64 {
+        self.concept.failures.as_ref().map_or(0, |n| n.0)
+    }
+
+    /// Unix ms before which a pull of every feed skips this one.
+    pub fn retry_after(&self) -> Option<u64> {
+        self.concept.retry_after.as_ref().map(|r| r.0)
     }
 
     /// Where the items go: the feed's path without its extension.
     pub fn base(&self) -> String {
-        Path::new(&self.path).with_extension("").to_string_lossy().into_owned()
+        Path::new(self.path()).with_extension("").to_string_lossy().into_owned()
     }
 }
 
@@ -331,7 +352,7 @@ pub async fn subscribe(
     let title = title.or(Some(f.title.clone()).filter(|t| !t.trim().is_empty()));
     let feed = add(vault, url, scrape, path, title, None, instructions).await?;
     let items = apply(vault, &feed, drafts(&feed.base(), &f)).await?;
-    Ok(Subscribed { feed: feed.path, items, warnings, scheduled: scheduled(vault).await? })
+    Ok(Subscribed { feed: feed.path().to_string(), items, warnings, scheduled: scheduled(vault).await? })
 }
 
 /// Whether tasks/pull-feeds.json is deployed here, so feeds are pulled twice a day.
@@ -367,7 +388,7 @@ pub async fn add(
     fields.insert(RETRY_AFTER.into(), Json::Null);
     let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
     let entity = note::put(vault, put, true).await?;
-    Feed::from_note(&note::load(vault, &entity).await?)
+    members(vault, Some(entity)).await?.pop().ok_or_else(|| Error::invalid("the feed was written but is not a feed"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -400,18 +421,33 @@ pub struct PullReport {
     pub waiting: Vec<String>,
 }
 
+/// Every member of the Feed concept, or the one `this`, grouped from its rows.
+async fn members(vault: &Vault, this: Option<Entity>) -> Result<Vec<Feed>> {
+    let query = match this {
+        Some(e) => Query::<concepts::Feed> { this: e.into(), ..Default::default() },
+        None => Query::<concepts::Feed>::default(),
+    };
+    let mut rows: BTreeMap<String, Vec<concepts::Feed>> = BTreeMap::new();
+    for r in vault.members(query).await? {
+        rows.entry(r.this.to_string()).or_default().push(r);
+    }
+    let mut out: Vec<Feed> = rows.values().map(|r| Feed::from_rows(r)).collect();
+    out.sort_by(|a, b| a.path().cmp(b.path()));
+    Ok(out)
+}
+
 /// The feeds to pull: one, or every feed in path order.
 pub async fn feeds(vault: &Vault, only: Option<&str>) -> Result<Vec<Feed>> {
-    let entities: Vec<Entity> = match only {
-        Some(href) => vec![note::resolve(vault, href).await?],
-        None => vault.claims(ArtifactSelector::new().the(vault::relation(URL)?)).await?.into_iter().map(|a| a.of).collect(),
-    };
-    let mut out = Vec::new();
-    for e in entities {
-        out.push(Feed::from_note(&note::load(vault, &e).await?)?);
+    match only {
+        Some(href) => {
+            let feeds = members(vault, Some(note::resolve(vault, href).await?)).await?;
+            if feeds.is_empty() {
+                return Err(Error::invalid(format!("{href} is not a feed")));
+            }
+            Ok(feeds)
+        }
+        None => members(vault, None).await,
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
 }
 
 /// The item entity for `key` of `feed`: the same on every device.
@@ -424,12 +460,12 @@ pub fn item_entity(feed: &Entity, key: &str) -> Entity {
 pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec<NewItem>> {
     let mut new = Vec::new();
     for d in drafts {
-        let entity = item_entity(&feed.entity, &d.key);
+        let entity = item_entity(&feed.concept.this, &d.key);
         if !note::load(vault, &entity).await?.values(ITEM_KEY).is_empty() {
             continue;
         }
         let mut fields = Map::new();
-        fields.insert(ITEM_FEED.into(), json!(feed.entity.to_string()));
+        fields.insert(ITEM_FEED.into(), json!(feed.concept.this.to_string()));
         fields.insert(ITEM_KEY.into(), json!(d.key));
         for (name, v) in [("url", &d.url), ("published", &d.published)] {
             if let Some(v) = v {
@@ -442,6 +478,7 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
             title: d.title.clone(),
             content: d.content.clone(),
             fields,
+            concept: Some("feed-item".into()),
             ..Default::default()
         };
         note::put(vault, put, true).await?;
@@ -473,7 +510,7 @@ pub fn backoff_ms(failures: u64, seed: &[u8]) -> u64 {
 /// The cache validator fields to write when `cache` differs from the
 /// feed's. Pure.
 fn cache_fields(feed: &Feed, cache: &html2feed::CacheValidators) -> Map<String, Json> {
-    if *cache == feed.cache_validators {
+    if *cache == feed.cache_validators() {
         return Map::new();
     }
     let value = |v: &Option<String>| v.as_ref().map_or(Json::Null, |s| json!(s));
@@ -489,13 +526,13 @@ fn cache_fields(feed: &Feed, cache: &html2feed::CacheValidators) -> Map<String, 
 fn backoff_fields(feed: &Feed, ok: bool, now: u64) -> Map<String, Json> {
     let mut fields = Map::new();
     if ok {
-        if feed.failures > 0 || feed.retry_after.is_some() {
+        if feed.failures() > 0 || feed.retry_after().is_some() {
             fields.insert(FAILURES.into(), Json::Null);
             fields.insert(RETRY_AFTER.into(), Json::Null);
         }
     } else {
-        let failures = feed.failures + 1;
-        let delay = backoff_ms(failures, format!("{}:{failures}", feed.entity).as_bytes());
+        let failures = feed.failures() + 1;
+        let delay = backoff_ms(failures, format!("{}:{failures}", feed.concept.this).as_bytes());
         fields.insert(FAILURES.into(), json!(failures));
         fields.insert(RETRY_AFTER.into(), if delay == 0 { Json::Null } else { json!(now + delay) });
     }
@@ -507,7 +544,7 @@ async fn write_fields(vault: &Vault, feed: &Feed, fields: Map<String, Json>) -> 
     if fields.is_empty() {
         return Ok(());
     }
-    let put = Put { entity: Some(feed.entity.to_string()), fields, ..Default::default() };
+    let put = Put { entity: Some(feed.concept.this.to_string()), fields, ..Default::default() };
     note::put(vault, put, true).await?;
     Ok(())
 }
@@ -525,17 +562,17 @@ pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
     let (feeds, waiting): (Vec<Feed>, Vec<Feed>) = feeds(vault, only)
         .await?
         .into_iter()
-        .partition(|f| only.is_some() || f.retry_after.is_none_or(|t| t <= now));
+        .partition(|f| only.is_some() || f.retry_after().is_none_or(|t| t <= now));
     // Each fetch owns its URL and options: a borrowing closure here is not
     // general enough for the MCP server's Send bound.
-    let jobs: Vec<_> = feeds.iter().map(|f| (f.url.clone(), f.scrape.clone(), f.cache_validators.clone())).collect();
+    let jobs: Vec<_> = feeds.iter().map(|f| (f.concept.url.0.clone(), f.scrape().clone(), f.cache_validators().clone())).collect();
     let mut fetched: Vec<_> = futures_util::stream::iter(jobs.into_iter().enumerate())
         .map(|(i, (url, scrape, cache))| async move { (i, fetch_if_changed(&url, &scrape, &cache).await) })
         .buffer_unordered(CONCURRENT_FETCHES)
         .collect()
         .await;
     fetched.sort_by_key(|(i, _)| *i);
-    let mut report = PullReport { waiting: waiting.into_iter().map(|f| f.path).collect(), ..Default::default() };
+    let mut report = PullReport { waiting: waiting.into_iter().map(|f| f.path().to_string()).collect(), ..Default::default() };
     for (feed, (_, fetched)) in feeds.into_iter().zip(fetched) {
         let (applied, mut fields) = match fetched {
             Ok(None) => (Ok(Vec::new()), Map::new()),
@@ -554,12 +591,12 @@ pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
         match applied {
             Ok(items) if items.is_empty() => {}
             Ok(items) => report.feeds.push(FeedItems {
-                feed: feed.path.clone(),
-                title: feed.title,
-                instructions: feed.instructions,
+                feed: feed.path().to_string(),
+                title: feed.concept.title.map(|t| t.0),
+                instructions: feed.concept.instructions.map(|i| i.0),
                 items,
             }),
-            Err(e) => report.errors.push(PullError { feed: feed.path, error: e.to_string() }),
+            Err(e) => report.errors.push(PullError { feed: feed.path().to_string(), error: e.to_string() }),
         }
     }
     Ok(report)

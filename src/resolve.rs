@@ -5,7 +5,10 @@
 //! the value both sides superseded; what is left goes to a person or a
 //! runner, and resolving retracts every value but the merged one.
 
-use dialog_artifacts::{ArtifactSelector, Entity};
+use std::collections::HashSet;
+
+use dialog_artifacts::history::{Record, Version};
+use dialog_artifacts::{ArtifactSelector, Entity, Value};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
@@ -13,7 +16,7 @@ use serde_json::{Map, Value as Json};
 use crate::diff::{self, Edit};
 use crate::error::{Error, Result};
 use crate::note::{self, CONTENT, PATH, Put, TITLE};
-use crate::runner::{self, Runner};
+use crate::runner;
 use crate::value::to_json;
 use crate::vault::{self, Vault};
 
@@ -84,15 +87,7 @@ async fn read_entity(vault: &Vault, entity: &Entity, the: &str) -> Result<Option
     if values.len() < 2 {
         return Ok(None);
     }
-    // ponytail: the ancestor is the newest value retracted and not current;
-    // exact once Dialog exposes each side's causal history.
-    let ancestor = vault
-        .history(entity, Some(the))
-        .await?
-        .into_iter()
-        .rev()
-        .find(|(_, asserted, v)| !asserted && !values.contains(v))
-        .map(|(_, _, v)| to_json(&v));
+    let ancestor = ancestor(&vault.records(entity, Some(the)).await?, &values).map(|v| to_json(&v));
     let path = vault.values(entity, PATH).await?.first().and_then(crate::value::text).map(str::to_string);
     let mut c = Conflict {
         entity: entity.to_string(),
@@ -113,6 +108,32 @@ async fn read_entity(vault: &Vault, entity: &Entity, the: &str) -> Result<Option
         }
     }
     Ok(Some(c))
+}
+
+/// The value every side superseded: following each value's cause, the
+/// newest version that all of them reach. Dialog records, with each claim,
+/// the versions of the claims it replaced.
+fn ancestor(records: &[(Version, Record)], values: &[Value]) -> Option<Value> {
+    let asserted: Vec<(&Version, &Value, &[Version])> = records
+        .iter()
+        .filter(|(_, r)| r.is_assertion())
+        .map(|(v, r)| (v, &r.claim().is, r.claim().cause.versions()))
+        .collect();
+    let reach = |value: &Value| {
+        let newest = asserted.iter().filter(|(_, is, _)| *is == value).max_by_key(|(v, _, _)| v.edition)?;
+        let (mut seen, mut todo) = (HashSet::new(), vec![*newest.0]);
+        while let Some(version) = todo.pop() {
+            if seen.insert(version) {
+                todo.extend(asserted.iter().filter(|(v, _, _)| **v == version).flat_map(|(_, _, cause)| cause.iter().copied()));
+            }
+        }
+        Some(seen)
+    };
+    let mut sides = values.iter().map(reach);
+    let first = sides.next()??;
+    let common: Vec<Version> = sides.try_fold(first, |acc, side| Some(&acc & &side?))?.into_iter().collect();
+    let newest = common.into_iter().max_by_key(|v| v.edition)?;
+    asserted.iter().find(|(v, _, _)| **v == newest).map(|(_, is, _)| (*is).clone())
 }
 
 impl Conflict {
@@ -160,7 +181,7 @@ pub async fn auto(vault: &Vault, href: &str, the: &str, runner: &str) -> Result<
     let reply = if c.merged.is_some() {
         Reply::default()
     } else {
-        let runner = Runner::load(vault, runner).await?;
+        let runner = runner::load(vault, runner).await?;
         let text = runner::invoke(&runner, &vault.dir, &format!("resolve/{href}"), &merge_prompt(&c)).await?;
         parse_reply(&text)?
     };

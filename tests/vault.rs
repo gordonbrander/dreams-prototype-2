@@ -153,6 +153,19 @@ async fn every_recipe_in_the_dialog_skill_runs() {
          "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}}],
         "reduce": {"count": {"apply": "count", "of": {"?": {"name": "note"}}}}}), 100).await.unwrap();
     assert!(counts.contains(&json!({"tag": "dream", "count": 2}).as_object().unwrap().clone()), "{counts:?}");
+
+    // Dialog's folds, by the names agents use.
+    let fold = |apply: &str| json!({"deduce": {"find": ["tag", "out"]}, "when": [
+        {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}},
+        {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}],
+        "reduce": {"out": {"apply": apply, "of": {"?": {"name": "path"}}}}});
+    let dream = |rows: Vec<dreams::notation::Row>| rows.into_iter().find(|r| r["tag"] == "dream").map(|r| r["out"].clone());
+    assert_eq!(dream(query(&v, &fold("count-distinct"), 100).await.unwrap()), Some(json!(2)));
+    assert_eq!(dream(query(&v, &fold("max"), 100).await.unwrap()), Some(json!("notes/sleep.md")));
+    let err = query(&v, &fold("median"), 100).await.unwrap_err().to_string();
+    assert!(err.contains("unknown fold"), "{err}");
 }
 
 fn query_tag(tag: &str) -> Json {
@@ -381,4 +394,56 @@ async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back(
     export(&v2, &out2).await.unwrap();
     let again: Json = serde_json::from_str(&std::fs::read_to_string(out2.join("recipes/pad-thai.json")).unwrap()).unwrap();
     assert_eq!(again["me.recipe"], exported["me.recipe"]);
+}
+
+#[tokio::test]
+async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
+    let dir = std::env::temp_dir().join(format!("dreams-seeded-{}", uuid::Uuid::now_v7()));
+    let v = dreams::vault::Vault::open(&dir).await.unwrap();
+    dreams::seed::seed(&v).await.unwrap();
+    let skills: Vec<String> = dreams::skill::list(&v).await.unwrap().into_iter().map(|s| s.name.0).collect();
+    assert!(skills.contains(&"dreams".to_string()) && skills.contains(&"dialog".to_string()), "{skills:?}");
+    let prompts = dreams::prompt::list(&v).await.unwrap();
+    assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.content.0.is_empty()));
+    // Two notes with one name: the newest serves it.
+    let put = dreams::note::Put {
+        path: Some("skills/dreams-copy.md".into()),
+        content: Some("newer".into()),
+        fields: [("dreams.skill/name", "dreams"), ("dreams.skill/description", "copy")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect(),
+        ..Default::default()
+    };
+    dreams::note::put(&v, put, true).await.unwrap();
+    let s = dreams::skill::find(&v, "skill://dreams/SKILL.md").await.unwrap().unwrap();
+    assert!(s.text().ends_with("newer"), "{}", s.text());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_subscription_rereads_only_when_a_write_touches_what_it_reads() {
+    let s = Sandbox::new();
+    let v = Vault::open(&s.0).await.unwrap();
+    write(&v, "a.md", "a", &["dream"]).await;
+    let (_, rule) = dreams::notation::prepare(&v, &query_tag("dream")).await.unwrap();
+    let mut sub = v.subscribe(rule);
+    assert!(v.poll(&mut sub).await.unwrap(), "the first poll reads");
+    assert_eq!(sub.results().len(), 1);
+    assert!(!v.poll(&mut sub).await.unwrap(), "nothing moved");
+    v.write_unstamped(vec![dreams::vault::assert(
+        &dialog_artifacts::Entity::new().unwrap(),
+        "dreams.feed/url",
+        dialog_artifacts::Value::String("https://example.com".into()),
+        dialog_artifacts::Pick::Last,
+    )
+    .unwrap()])
+    .await
+    .unwrap();
+    assert!(!v.poll(&mut sub).await.unwrap(), "a write the query doesn't read is free");
+    write(&v, "c.md", "c", &[]).await;
+    assert!(!v.poll(&mut sub).await.unwrap(), "nor is a note without the tag");
+    write(&v, "b.md", "b", &["dream"]).await;
+    assert!(v.poll(&mut sub).await.unwrap());
+    assert_eq!(sub.results().len(), 2);
 }

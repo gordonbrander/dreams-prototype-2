@@ -53,7 +53,8 @@ async fn sync_and_conflict() {
     assert!(b.pull().await.unwrap());
     assert_eq!(note::get(&b, "notes/x.md").await.unwrap().text(CONTENT), Some("one\n"));
 
-    // Both edit without seeing each other.
+    // Both edit without seeing each other; A twice.
+    note::put(&a, content("notes/x.md", "one\nfirst from a\n"), false).await.unwrap();
     note::put(&a, content("notes/x.md", "one\nfrom a\n"), false).await.unwrap();
     note::put(&b, content("notes/x.md", "one\nfrom b\n"), false).await.unwrap();
     a.push().await.unwrap();
@@ -66,6 +67,7 @@ async fn sync_and_conflict() {
         let conflicts = resolve::list(v, &[CONTENT.to_string()]).await.unwrap();
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert_eq!(conflicts[0].values.len(), 2);
+        assert_eq!(conflicts[0].ancestor, Some(serde_json::json!("one\n")), "the value both edits replaced");
     }
 
     // A publishes; B follows A's public folder under a petname and links to it.
@@ -93,6 +95,30 @@ async fn sync_and_conflict() {
     assert_eq!(names, ["peer-alice", "vault"]);
     let report = peer::sync(&b, true).await.unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
+
+    // A remote's name, folder and repository come back from Dialog's records.
+    let origin = peer::remotes(&a).await.unwrap().into_iter().find(|r| r.space == "vault").unwrap();
+    assert_eq!((origin.name.as_str(), origin.location.as_str()), ("origin", remote.to_str().unwrap()));
+    assert_eq!(origin.repository, a.repository());
+
+    // A forgotten remote is neither listed nor synced: A's next edit stays with A.
+    peer::rm_remote(&a, "vault", "origin").await.unwrap();
+    assert!(!peer::remotes(&a).await.unwrap().iter().any(|r| r.space == "vault"));
+    assert!(peer::rm_remote(&a, "vault", "origin").await.is_err());
+    note::put(&a, content("notes/y.md", "after\n"), false).await.unwrap();
+    let report = peer::sync(&a, true).await.unwrap();
+    assert!(!report.pushed.contains(&"vault".to_string()), "{report:?}");
+    b.pull().await.unwrap();
+    assert!(note::get(&b, "notes/y.md").await.is_err());
+
+    // Re-adding it elsewhere leaves no trace of the old folder: the same
+    // repository is the same Dialog contact, and its old address is gone.
+    let moved = base.join("remote2");
+    peer::add_remote(&a, "vault", "origin", moved.to_str().unwrap(), None).await.unwrap();
+    let vault_remotes: Vec<_> = peer::remotes(&a).await.unwrap().into_iter().filter(|r| r.space == "vault").collect();
+    assert_eq!(vault_remotes.iter().map(|r| r.location.as_str()).collect::<Vec<_>>(), [moved.to_str().unwrap()], "{vault_remotes:?}");
+    let report = peer::sync(&a, true).await.unwrap();
+    assert!(report.pushed.contains(&"vault".to_string()), "{report:?}");
 }
 
 #[test]

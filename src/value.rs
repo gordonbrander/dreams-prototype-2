@@ -23,7 +23,14 @@ pub fn to_json(value: &Value) -> Json {
 /// A JSON scalar as a value. `as_type` is an attribute's declared type
 /// (`text:`, `entity:`, ...); without one, a string is text and a whole
 /// number is natural, or integer when negative.
+/// A declared type without its size: `natural:64` is `natural:`. Dialog
+/// types numbers by size; dreams stores and checks the kind.
+pub fn kind(as_type: &str) -> &str {
+    as_type.find(':').map_or(as_type, |i| &as_type[..=i])
+}
+
 pub fn from_json(json: &Json, as_type: Option<&str>) -> Result<Value> {
+    let as_type = as_type.map(kind);
     let wrong = |want: &str| Error::invalid(format!("expected {want}, got {json}"));
     Ok(match (as_type, json) {
         (Some("entity:"), Json::String(s)) => Value::Entity(entity(s)?),
