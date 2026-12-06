@@ -10,19 +10,18 @@
 //! running until the next deploy. Each run writes a receipt, a Run entity
 //! linking the version that ran, which syncs.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use dialog_artifacts::{ArtifactSelector, Entity, Instruction, Pick, Value};
+use dialog_artifacts::{ArtifactSelector, Changes, Entity, Instruction, Pick, Value};
 use dialog_repository::schema::EntityExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 
-use dialog_query::Query;
+use dialog_query::{Query, Statement};
 
-use crate::concepts;
+use crate::concepts::{self, deploy::{self, Schedule}};
 use crate::error::{Error, Result};
 use crate::notation::{self, MAX_LIMIT};
 use crate::note::{self, Note, Put};
@@ -159,15 +158,6 @@ async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(T
 
 // ---- deploy state (local repository) -----------------------------------
 
-const VERSION: &str = "dreams.deploy/version";
-const ENABLED: &str = "dreams.deploy/enabled";
-const ENABLED_AT: &str = "dreams.deploy/enabled-at";
-const LAST_RUN: &str = "dreams.deploy/last-run";
-const LEASE_UNTIL: &str = "dreams.deploy/lease-until";
-const REQUESTED: &str = "dreams.deploy/requested";
-const ROWS: &str = "dreams.deploy/rows";
-const SESSION: &str = "dreams.deploy/session";
-const PENDING: &str = "dreams.deploy/pending";
 const LAST_TICK: &str = "dreams.scheduler/last-tick";
 
 /// This device's schedule for one task.
@@ -202,59 +192,16 @@ pub struct Pending {
     pub rows: Vec<Json>,
 }
 
-fn state_entity(task: &Entity) -> Entity {
-    Entity::of(&("dreams.deploy", task.to_string()))
-}
-
 pub async fn state(vault: &Vault, task: &Entity) -> Result<Option<State>> {
-    let claims = vault.local_claims(ArtifactSelector::new().of(state_entity(task))).await?;
-    if claims.is_empty() {
-        return Ok(None);
-    }
-    let facts: BTreeMap<String, Value> = claims.into_iter().map(|a| (a.the.to_string(), a.is)).collect();
-    let text = |the: &str| facts.get(the).and_then(value::text).unwrap_or_default().to_string();
-    let n = |the: &str| facts.get(the).and_then(value::natural).unwrap_or_default();
-    let yes = |the: &str| facts.get(the) == Some(&Value::Boolean(true));
-    let rows = text(ROWS);
-    let pending = text(PENDING);
-    Ok(Some(State {
-        version: text(VERSION),
-        enabled: yes(ENABLED),
-        enabled_at: n(ENABLED_AT),
-        last_run: n(LAST_RUN),
-        lease_until: n(LEASE_UNTIL),
-        requested: yes(REQUESTED),
-        rows: if rows.is_empty() { Vec::new() } else { serde_json::from_str(&rows)? },
-        session: text(SESSION),
-        pending: if pending.is_empty() { None } else { Some(serde_json::from_str(&pending)?) },
-    }))
+    let query = Query::<Schedule> { this: deploy::entity(task).into(), ..Default::default() };
+    vault.local_members(query).await?.pop().map(Schedule::state).transpose()
 }
 
-/// Every fact of `state`, as assertions.
-// ponytail: rewrites every field, rows included, on each change; split rows out if they grow large.
+/// Every fact of `s`, as assertions.
 fn state_changes(task: &Entity, s: &State) -> Result<Vec<Instruction>> {
-    let of = state_entity(task);
-    let text = |s: String| Value::String(s);
-    let n = |n: u64| Value::UnsignedInt(n.into());
-    let pending = match &s.pending {
-        Some(p) => serde_json::to_string(p)?,
-        None => String::new(),
-    };
-    [
-        ("dreams.deploy/task", Value::Entity(task.clone())),
-        (VERSION, text(s.version.clone())),
-        (ENABLED, Value::Boolean(s.enabled)),
-        (ENABLED_AT, n(s.enabled_at)),
-        (LAST_RUN, n(s.last_run)),
-        (LEASE_UNTIL, n(s.lease_until)),
-        (REQUESTED, Value::Boolean(s.requested)),
-        (ROWS, text(serde_json::to_string(&s.rows)?)),
-        (SESSION, text(s.session.clone())),
-        (PENDING, text(pending)),
-    ]
-    .into_iter()
-    .map(|(the, v)| assert(&of, the, v, Pick::Last))
-    .collect()
+    let mut changes = Changes::new();
+    Statement::assert(Schedule::new(task, s)?, &mut changes);
+    Ok(changes.into_iter().collect())
 }
 
 async fn save(vault: &Vault, task: &Entity, s: &State) -> Result<()> {

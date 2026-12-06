@@ -335,6 +335,12 @@ impl Vault {
         self.vault.select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))
     }
 
+    /// Every member of a concept in the local repository.
+    pub async fn local_members<Q: Application + 'static>(&self, query: Q) -> Result<Vec<Q::Conclusion>> {
+        self.local.refresh(&self.env).await.map_err(Error::dialog)?;
+        self.local.select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))
+    }
+
     /// Run a concept query, with `rule` layered over the vault for this
     /// query only when given (SPEC §8.3).
     pub async fn select(&self, query: ConceptQuery, rule: Option<DeductiveRule>) -> Result<Vec<ConceptConclusion>> {
