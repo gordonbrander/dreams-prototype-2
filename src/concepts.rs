@@ -109,6 +109,8 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
                     attr("dreams.feed/limit", "natural:", "last:", opt, "Max items per pull. Default 100"),
                     attr("dreams.feed/force-scrape", "boolean:", "last:", opt, "Ignore any real feed and scrape the HTML"),
                     attr("dreams.feed/instructions", "text:", "last:", opt, "For the agent that processes the items"),
+                    attr("dreams.feed/etag", "text:", "last:", opt, "The ETag at the last pull, sent back so an unchanged feed is skipped"),
+                    attr("dreams.feed/last-modified", "text:", "last:", opt, "The Last-Modified at the last pull, sent back so an unchanged feed is skipped"),
                 ],
             ),
         ),

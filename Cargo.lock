@@ -2238,9 +2238,9 @@ dependencies = [
 
 [[package]]
 name = "html2feed"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9de570b559dbbc71cff182eb4a7adff760a8f3c5ea3941228c9620cfc967a13"
+checksum = "efa39a445e0f0d04a8283bb342d9e12590687b29c8a30ab5c4b402188a2532dd"
 dependencies = [
  "encoding_rs",
  "feed-rs",

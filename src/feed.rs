@@ -31,6 +31,10 @@ pub const DATE_SELECTOR: &str = "dreams.feed/date-selector";
 pub const SUMMARY_SELECTOR: &str = "dreams.feed/summary-selector";
 pub const LIMIT: &str = "dreams.feed/limit";
 pub const FORCE_SCRAPE: &str = "dreams.feed/force-scrape";
+/// The feed's `ETag` at the last pull that wrote its items.
+pub const ETAG: &str = "dreams.feed/etag";
+/// The feed's `Last-Modified` at the last pull that wrote its items.
+pub const LAST_MODIFIED: &str = "dreams.feed/last-modified";
 pub const ITEM_FEED: &str = "dreams.feed-item/feed";
 pub const ITEM_KEY: &str = "dreams.feed-item/key";
 
@@ -149,6 +153,8 @@ pub struct Feed {
     pub tags: Vec<String>,
     pub instructions: Option<String>,
     pub scrape: Scrape,
+    /// Sent with the next pull: an unchanged feed answers 304 and is skipped.
+    pub cache_validators: html2feed::CacheValidators,
 }
 
 impl Feed {
@@ -161,6 +167,10 @@ impl Feed {
             tags: note.texts(note::TAG),
             instructions: note.text(INSTRUCTIONS).map(str::to_string),
             scrape: Scrape::from_note(note),
+            cache_validators: html2feed::CacheValidators {
+                etag: note.text(ETAG).map(str::to_string),
+                last_modified: note.text(LAST_MODIFIED).map(str::to_string),
+            },
             url,
             path,
         })
@@ -196,6 +206,21 @@ pub struct Draft {
 /// (selectors that matched nothing, a source with no items).
 pub async fn fetch(url: &str, scrape: &Scrape) -> Result<(html2feed::Feed, Vec<String>)> {
     html2feed::feed_for(&html2feed::client(), url, &scrape.options()).await.map_err(|e| Error::invalid(e.to_string()))
+}
+
+/// [`fetch`], made conditional by `cache`: None when the server says the
+/// feed has not changed since the fetch that gave `cache`.
+pub async fn fetch_if_changed(
+    url: &str,
+    scrape: &Scrape,
+    cache: &html2feed::CacheValidators,
+) -> Result<Option<(html2feed::Feed, Vec<String>)>> {
+    let opts = html2feed::Options { cache_validators: cache.clone(), ..scrape.options() };
+    match html2feed::feed_for(&html2feed::client(), url, &opts).await {
+        Ok(fetched) => Ok(Some(fetched)),
+        Err(html2feed::Error::NotModified { .. }) => Ok(None),
+        Err(e) => Err(Error::invalid(e.to_string())),
+    }
 }
 
 /// The items to write under `base`, oldest first. Pure.
@@ -319,6 +344,10 @@ pub async fn add(
     if let Some(i) = instructions {
         fields.insert(INSTRUCTIONS.into(), json!(i));
     }
+    // New options can change the items, so the next pull must fetch in full:
+    // a 304 would hide them.
+    fields.insert(ETAG.into(), Json::Null);
+    fields.insert(LAST_MODIFIED.into(), Json::Null);
     let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
     let entity = note::put(vault, put, true).await?;
     Feed::from_note(&note::load(vault, &entity).await?)
@@ -400,18 +429,36 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
     Ok(new)
 }
 
+/// Store `cache` on the feed note, for the next pull. No write when it is
+/// what the note has.
+async fn save_cache_validators(vault: &Vault, feed: &Feed, cache: &html2feed::CacheValidators) -> Result<()> {
+    if *cache == feed.cache_validators {
+        return Ok(());
+    }
+    let value = |v: &Option<String>| v.as_ref().map_or(Json::Null, |s| json!(s));
+    let fields = [(ETAG, value(&cache.etag)), (LAST_MODIFIED, value(&cache.last_modified))];
+    let put = Put {
+        entity: Some(feed.entity.to_string()),
+        fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        ..Default::default()
+    };
+    note::put(vault, put, true).await?;
+    Ok(())
+}
+
 /// Fetch and write one feed or every feed, each with its stored options.
 /// Feeds are fetched up to CONCURRENT_FETCHES at once, as they finish, so
 /// one slow host does not hold up the others. All are fetched before any is
 /// written: a fetch left unpolled during a long write would keep its request
-/// timer running and could time out.
+/// timer running and could time out. A feed unchanged since its stored
+/// cache validators answers 304 and has no new items.
 pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
     let feeds = feeds(vault, only).await?;
     // Each fetch owns its URL and options: a borrowing closure here is not
     // general enough for the MCP server's Send bound.
-    let jobs: Vec<(String, Scrape)> = feeds.iter().map(|f| (f.url.clone(), f.scrape.clone())).collect();
+    let jobs: Vec<_> = feeds.iter().map(|f| (f.url.clone(), f.scrape.clone(), f.cache_validators.clone())).collect();
     let mut fetched: Vec<_> = futures_util::stream::iter(jobs.into_iter().enumerate())
-        .map(|(i, (url, scrape))| async move { (i, fetch(&url, &scrape).await) })
+        .map(|(i, (url, scrape, cache))| async move { (i, fetch_if_changed(&url, &scrape, &cache).await) })
         .buffer_unordered(CONCURRENT_FETCHES)
         .collect()
         .await;
@@ -419,7 +466,13 @@ pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
     let mut report = PullReport::default();
     for (feed, (_, fetched)) in feeds.into_iter().zip(fetched) {
         let applied = match fetched {
-            Ok((f, _)) => apply(vault, &feed, drafts(&feed.base(), &f)).await,
+            Ok(None) => Ok(Vec::new()),
+            // The validators are saved only once the items are written, so a
+            // later 304 never stands in for items that were not saved.
+            Ok(Some((f, _))) => match apply(vault, &feed, drafts(&feed.base(), &f)).await {
+                Ok(items) => save_cache_validators(vault, &feed, &f.source.cache_validators).await.map(|()| items),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         match applied {

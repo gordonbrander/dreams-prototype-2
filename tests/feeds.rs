@@ -154,3 +154,58 @@ async fn a_pull_reports_each_unreachable_feed_and_goes_on() {
     let failed: Vec<&str> = r.errors.iter().map(|e| e.feed.as_str()).collect();
     assert_eq!(failed, ["feeds/127-0-0-1-9-a-xml.md", "feeds/127-0-0-1-9-b-xml.md"], "in path order");
 }
+
+/// A local server for one feed: the RSS fixture with `ETag: "v1"`, or a 304
+/// when the request sends that ETag back. Returns its feed URL and a count
+/// of the 304s it sent.
+fn etag_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/rss.xml", listener.local_addr().unwrap());
+    let not_modified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = not_modified.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let response = if request.contains("if-none-match: \"v1\"") {
+                count.fetch_add(1, Ordering::SeqCst);
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RSS}",
+                    RSS.len()
+                )
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (url, not_modified)
+}
+
+#[tokio::test]
+async fn an_unchanged_feed_answers_304_and_new_options_fetch_it_in_full() {
+    use std::sync::atomic::Ordering;
+    let mut dirs = Dirs(vec![]);
+    let v = empty_vault(&mut dirs).await;
+    let (url, not_modified) = etag_server();
+    feed::add(&v, &url, &Scrape::default(), None, None, None, None).await.unwrap();
+
+    let first = feed::pull(&v, None).await.unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(first.feeds[0].items.len(), 2);
+    let f = feed::feeds(&v, None).await.unwrap().remove(0);
+    assert_eq!(f.cache_validators.etag.as_deref(), Some("\"v1\""), "saved once the items are written");
+
+    let second = feed::pull(&v, None).await.unwrap();
+    assert!(second.errors.is_empty() && second.feeds.is_empty(), "a 304 is no items and no error");
+    assert_eq!(not_modified.load(Ordering::SeqCst), 1);
+
+    let f = feed::add(&v, &url, &Scrape { limit: Some(1), ..Default::default() }, None, None, None, None).await.unwrap();
+    assert!(f.cache_validators.is_empty(), "new options clear the validators");
+    feed::pull(&v, None).await.unwrap();
+    assert_eq!(not_modified.load(Ordering::SeqCst), 1, "so the next pull fetches in full");
+}
