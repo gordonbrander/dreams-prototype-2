@@ -16,6 +16,8 @@ use dialog_repository::schema::EntityExt as _;
 use dialog_capability::Subject;
 use dialog_credentials::{Credential, SignerCredential, VerifierCredential};
 use dialog_effects::credential::prelude::*;
+use dialog_effects::MethodExt as _;
+use dialog_effects::peer::prelude::{PeersExt as _, WritePeersExt as _};
 use dialog_remote_fs::FsAddress;
 use dialog_storage::provider::FileSystem;
 use dialog_storage::resource::Resource as _;
@@ -231,6 +233,14 @@ impl Vault {
             }
             let target = remote.branch(branch.as_str()).open().perform(&self.env).await.map_err(Error::dialog)?;
             self.vault.unset_upstream(target).perform(&self.env).await.map_err(Error::dialog)?;
+            // Forget the contact too: a later remote of the same repository
+            // is the same contact, and must not inherit its old addresses.
+            let peers = Subject::from(self.env.home().clone()).writer().peers();
+            for address in remote.addresses() {
+                let encoded = dialog_repository::peer_address(address).map_err(Error::dialog)?;
+                peers.clone().remove_address(remote.peer().clone(), encoded).perform(&self.env).await.map_err(Error::dialog)?;
+            }
+            peers.remove_name(remote.peer().clone()).perform(&self.env).await.map_err(Error::dialog)?;
             return Ok(true);
         }
         Ok(false)

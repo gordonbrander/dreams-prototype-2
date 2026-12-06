@@ -108,6 +108,15 @@ async fn sync_and_conflict() {
     assert!(!report.pushed.contains(&"vault".to_string()), "{report:?}");
     b.pull().await.unwrap();
     assert!(note::get(&b, "notes/y.md").await.is_err());
+
+    // Re-adding it elsewhere leaves no trace of the old folder: the same
+    // repository is the same Dialog contact, and its old address is gone.
+    let moved = base.join("remote2");
+    peer::add_remote(&a, "vault", "origin", moved.to_str().unwrap(), None).await.unwrap();
+    let vault_remotes: Vec<_> = peer::remotes(&a).await.unwrap().into_iter().filter(|r| r.space == "vault").collect();
+    assert_eq!(vault_remotes.iter().map(|r| r.location.as_str()).collect::<Vec<_>>(), [moved.to_str().unwrap()], "{vault_remotes:?}");
+    let report = peer::sync(&a, true).await.unwrap();
+    assert!(report.pushed.contains(&"vault".to_string()), "{report:?}");
 }
 
 #[test]

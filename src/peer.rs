@@ -87,8 +87,8 @@ pub async fn add_remote(vault: &Vault, space: &str, name: &str, location: &str, 
     Ok(remote)
 }
 
-/// Forget a remote: the space no longer syncs with it.
-// ponytail: the Dialog contact (name, address) stays; re-adding a remote of the same repository adds its address beside the old one.
+/// Forget a remote: the space no longer syncs with it, and Dialog forgets
+/// the contact's name and addresses.
 pub async fn rm_remote(vault: &Vault, space: &str, name: &str) -> Result<()> {
     if !vault.view(space).await?.remove_remote(name).await? {
         return Err(Error::not_found(format!("remote {name} of {space}")));
