@@ -153,6 +153,19 @@ async fn every_recipe_in_the_dialog_skill_runs() {
          "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}}],
         "reduce": {"count": {"apply": "count", "of": {"?": {"name": "note"}}}}}), 100).await.unwrap();
     assert!(counts.contains(&json!({"tag": "dream", "count": 2}).as_object().unwrap().clone()), "{counts:?}");
+
+    // Dialog's folds, by the names agents use.
+    let fold = |apply: &str| json!({"deduce": {"find": ["tag", "out"]}, "when": [
+        {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}},
+        {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}],
+        "reduce": {"out": {"apply": apply, "of": {"?": {"name": "path"}}}}});
+    let dream = |rows: Vec<dreams::notation::Row>| rows.into_iter().find(|r| r["tag"] == "dream").map(|r| r["out"].clone());
+    assert_eq!(dream(query(&v, &fold("count-distinct"), 100).await.unwrap()), Some(json!(2)));
+    assert_eq!(dream(query(&v, &fold("max"), 100).await.unwrap()), Some(json!("notes/sleep.md")));
+    let err = query(&v, &fold("median"), 100).await.unwrap_err().to_string();
+    assert!(err.contains("unknown fold"), "{err}");
 }
 
 fn query_tag(tag: &str) -> Json {

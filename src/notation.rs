@@ -6,14 +6,14 @@
 //! - `{"assert": {"concept": "<name>"}}` names a concept instead of inlining it.
 //! - Dialog requires a rule to bind `this`. With `find`, dreams renames the
 //!   first entity variable (one bound at a premise's `this`) to `this`.
-//! - Dialog at this tag refuses `reduce` in a deductive rule, so dreams
-//!   folds the rows itself: group by the `find` columns not reduced.
+//! - `reduce` runs Dialog's fold on the rule's solutions, since a deductive
+//!   rule refuses `reduce` at this tag.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use dialog_artifacts::Value;
-use dialog_query::{Any, Binding, DeductiveRuleDescriptor, Term};
+use dialog_query::{Aggregator, Any, Binding, DeductiveRuleDescriptor, Match, Reduce, ReduceEntry, Term};
 use serde_json::{Map, Value as Json, json};
 
 use crate::concepts;
@@ -38,24 +38,12 @@ pub async fn query(vault: &Vault, rule: &Json, limit: usize) -> Result<Vec<Row>>
         .await
         .map_err(|_| Error::query("the query ran longer than 5 s", Some("bind more of its terms to constants")))??;
 
+    // Distinct rows: one derivation of a row counts once.
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for m in matches {
-        let mut r = Row::new();
-        for (column, var) in &plan.read {
-            let v = match m.lookup(&Term::<Any>::var(var.as_str())) {
-                Ok(Binding::Present(v)) => to_json(&v),
-                _ => Json::Null,
-            };
-            r.insert(column.clone(), v);
-        }
-        if seen.insert(Json::Object(r.clone()).to_string()) {
-            out.push(r);
-        }
-    }
+    let matches: Vec<Match> = matches.into_iter().filter(|m| seen.insert(Json::Object(read(m, &plan.read)).to_string())).collect();
     let mut out = match &plan.reduce {
-        Some(reduce) => fold(out, &plan.columns, reduce)?,
-        None => out.into_iter().map(|r| project(r, &plan.columns)).collect(),
+        Some(reduce) => fold(matches, &plan, reduce).await?,
+        None => matches.iter().map(|m| project(read(m, &plan.read), &plan.columns)).collect(),
     };
     out.truncate(limit);
     Ok(out)
@@ -313,58 +301,40 @@ fn project(mut row: Row, columns: &[String]) -> Row {
     columns.iter().map(|c| (c.clone(), row.remove(c).unwrap_or(Json::Null))).collect()
 }
 
-/// Group `rows` by the columns not reduced, and fold each group.
-fn fold(rows: Vec<Row>, columns: &[String], reduce: &Map<String, Json>) -> Result<Vec<Row>> {
-    let keys: Vec<&String> = columns.iter().filter(|c| !reduce.contains_key(*c)).collect();
-    let mut groups: Vec<(Vec<Json>, Vec<Row>)> = Vec::new();
-    for row in rows {
-        let key: Vec<Json> = keys.iter().map(|k| row.get(*k).cloned().unwrap_or(Json::Null)).collect();
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => g.push(row),
-            None => groups.push((key, vec![row])),
-        }
-    }
-    groups
-        .into_iter()
-        .map(|(key, group)| {
-            let mut out = Row::new();
-            for (k, v) in keys.iter().zip(key) {
-                out.insert((*k).clone(), v);
-            }
-            for (field, spec) in reduce {
-                let of = spec["of"]["?"]["name"].as_str().unwrap_or_default();
-                let values: Vec<&Json> = group.iter().filter_map(|r| r.get(of)).filter(|v| !v.is_null()).collect();
-                out.insert(field.clone(), aggregate(spec["apply"].as_str().unwrap_or_default(), &values)?);
-            }
-            Ok(project(out, columns))
+/// One row of a solution: each column, read from its variable.
+fn read(m: &Match, read: &[(String, String)]) -> Row {
+    read.iter()
+        .map(|(column, var)| {
+            let v = match m.lookup(&Term::<Any>::var(var.as_str())) {
+                Ok(Binding::Present(v)) => to_json(&v),
+                _ => Json::Null,
+            };
+            (column.clone(), v)
         })
         .collect()
 }
 
-fn aggregate(apply: &str, values: &[&Json]) -> Result<Json> {
-    let numbers = || values.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>();
-    let number = |f: f64| if f.fract() == 0.0 && f.abs() < 9e15 { json!(f as i64) } else { json!(f) };
-    let order = |a: &&&Json, b: &&&Json| match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        _ => a.to_string().cmp(&b.to_string()),
-    };
-    Ok(match apply {
-        "count" => json!(values.len()),
-        "count-distinct" => json!(values.iter().map(|v| v.to_string()).collect::<HashSet<_>>().len()),
-        "sum" => number(numbers().iter().sum()),
-        "avg" => {
-            let n = numbers();
-            if n.is_empty() { Json::Null } else { json!(n.iter().sum::<f64>() / n.len() as f64) }
-        }
-        "min" => values.iter().min_by(order).map_or(Json::Null, |v| (*v).clone()),
-        "max" => values.iter().max_by(order).map_or(Json::Null, |v| (*v).clone()),
-        other => {
-            return Err(Error::query(
-                format!("unknown fold {other:?}"),
-                Some("use count, count-distinct, sum, min, max or avg"),
-            ));
-        }
-    })
+/// Dialog's fold: group by the columns not reduced, and fold each group.
+async fn fold(matches: Vec<Match>, plan: &Plan, reduce: &Map<String, Json>) -> Result<Vec<Row>> {
+    let var = |column: &str| plan.read.iter().find(|(c, _)| c == column).map_or(column.to_string(), |(_, v)| v.clone());
+    let groups = plan.columns.iter().filter(|c| !reduce.contains_key(*c)).map(|c| var(c)).collect();
+    let entries = reduce
+        .iter()
+        .map(|(field, spec)| {
+            let apply: Aggregator = serde_json::from_value(spec["apply"].clone()).map_err(|_| {
+                Error::query(format!("unknown fold {}", spec["apply"]), Some("use count, count-distinct, sum, min, max or avg"))
+            })?;
+            let of = var(spec["of"]["?"]["name"].as_str().unwrap_or_default());
+            Ok(ReduceEntry::new(field.as_str(), apply, Term::var(of.as_str())))
+        })
+        .collect::<Result<_>>()?;
+    let folded = Reduce::new(groups, entries)
+        .fold(futures_util::stream::iter(matches.into_iter().map(Ok)))
+        .await
+        .map_err(|e| Error::query(e, None))?;
+    let columns: Vec<(String, String)> =
+        plan.columns.iter().map(|c| (c.clone(), if reduce.contains_key(c) { c.clone() } else { var(c) })).collect();
+    Ok(folded.iter().map(|m| read(m, &columns)).collect())
 }
 
 /// Turn a Dialog error message into advice an agent can act on.
@@ -393,20 +363,5 @@ mod tests {
         let p = plan(rule, &BTreeMap::new()).unwrap();
         assert_eq!(p.read, vec![("note".to_string(), "this".to_string()), ("path".to_string(), "path".to_string())]);
         assert_eq!(p.columns, vec!["note", "path"]);
-    }
-
-    #[test]
-    fn folds_group_by_the_columns_not_reduced() {
-        let rows = vec![
-            json!({"tag": "a", "note": "1"}),
-            json!({"tag": "a", "note": "2"}),
-            json!({"tag": "b", "note": "1"}),
-        ]
-        .into_iter()
-        .map(|r| r.as_object().unwrap().clone())
-        .collect();
-        let reduce = json!({"count": {"apply": "count", "of": {"?": {"name": "note"}}}});
-        let out = fold(rows, &["tag".into(), "count".into()], reduce.as_object().unwrap()).unwrap();
-        assert_eq!(Json::from(out), json!([{"tag": "a", "count": 2}, {"tag": "b", "count": 1}]));
     }
 }
