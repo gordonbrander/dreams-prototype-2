@@ -1,5 +1,6 @@
 //! A runner: its attributes, and the Runner and RunnerVersion concepts.
 
+use dialog_artifacts::Value;
 use dialog_query::{Attribute, Concept, Entity};
 
 use crate::concepts::{note, version};
@@ -35,6 +36,36 @@ pub struct RunnerVersion {
     pub source: version::Source,
     pub command: Command,
     pub timeout: Option<Timeout>,
+}
+
+/// A version freezes a runner: its id is the hash of its facts, so an
+/// edit to the runner makes a new version and an edit to the version is
+/// caught.
+impl RunnerVersion {
+    pub fn of(runner: &Runner) -> RunnerVersion {
+        let mut v = RunnerVersion {
+            this: runner.this.clone(),
+            source: version::Source(runner.this.clone()),
+            command: runner.command.clone(),
+            timeout: runner.timeout.clone(),
+        };
+        v.this = version::id(&v.facts());
+        v
+    }
+
+    fn facts(&self) -> Vec<(String, Value)> {
+        let mut facts = vec![
+            version::fact(version::Source::the(), Value::Entity(self.source.0.clone())),
+            version::fact(Command::the(), Value::String(self.command.0.clone())),
+        ];
+        facts.extend(self.timeout.as_ref().map(|t| version::fact(Timeout::the(), Value::String(t.0.clone()))));
+        facts
+    }
+
+    /// Whether its facts still hash to its id.
+    pub fn intact(&self) -> bool {
+        version::id(&self.facts()) == self.this
+    }
 }
 
 /// What a runner's type can't say: its command is a JSON argv, its timeout

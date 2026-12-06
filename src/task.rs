@@ -29,7 +29,7 @@ use crate::notation::{self, MAX_LIMIT};
 use crate::note::{self, Note, Put};
 use crate::runner::{self, Context, Outcome, Runner};
 use crate::text::truncate_bytes;
-use crate::value::{self, to_json};
+use crate::value;
 use crate::vault::{self, Body, Vault, assert, now_ms};
 
 pub const RUNNER: &str = "dreams.task/runner";
@@ -72,10 +72,7 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
         Some(r) => r.check().map(|()| r).map_err(|e| e.to_string()),
         None => Err(format!("the runner of {} does not exist", task.path.0)),
     };
-    let version = match runner {
-        Ok(_) => Some(make_version(&note::load(vault, entity).await?, &note::load(vault, &task.runner.0).await?)?),
-        Err(_) => None,
-    };
+    let version = runner.as_ref().ok().map(|r| make_version(&task, r));
     Ok(Loaded { task, runner, version })
 }
 
@@ -84,50 +81,22 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
 /// Links a version to the task or runner it freezes.
 pub const SOURCE: &str = "dreams.version/source";
 
-/// The relations a version of `concept` copies from its source: every
-/// field of the version concept but `source`, and for a task, `runner`,
-/// which links the runner's version instead.
-fn frozen(concept: &str) -> Vec<String> {
-    let c = concepts::builtin(concept).expect("a built-in version concept");
-    c["with"].as_object().into_iter().flat_map(|w| w.values()).filter_map(|a| a["the"].as_str()).filter(|the| *the != SOURCE && *the != RUNNER).map(str::to_string).collect()
+/// The task version of `task` with `runner`, and the facts that write it
+/// and the runner's version.
+fn make_version(task: &Task, runner: &Runner) -> (Entity, Vec<Instruction>) {
+    let r = concepts::RunnerVersion::of(runner);
+    let t = concepts::TaskVersion::of(task, &r);
+    let id = t.this.clone();
+    let mut changes = Changes::new();
+    Statement::assert(r, &mut changes);
+    Statement::assert(t, &mut changes);
+    (id, changes.into_iter().collect())
 }
 
-/// A version's id: the hash of every one of its facts.
-fn version_id(facts: &[(String, Value)]) -> Entity {
-    let mut pairs: Vec<(&str, String)> = facts.iter().map(|(the, is)| (the.as_str(), to_json(is).to_string())).collect();
-    pairs.sort();
-    Entity::of(&("dreams.version", pairs))
-}
-
-/// Freeze the current value of each of `fields` of `note`, plus `extra`.
-fn freeze(note: &Note, fields: &[String], extra: Option<(&str, Value)>) -> Result<(Entity, Vec<Instruction>)> {
-    let mut facts = vec![(SOURCE.to_string(), Value::Entity(note.entity.clone()))];
-    facts.extend(fields.iter().filter_map(|the| note.first(the).map(|v| (the.to_string(), v.clone()))));
-    facts.extend(extra.map(|(the, v)| (the.to_string(), v)));
-    let id = version_id(&facts);
-    let changes = facts.into_iter().map(|(the, is)| assert(&id, &the, is, Pick::Last)).collect::<Result<_>>()?;
-    Ok((id, changes))
-}
-
-/// The version of `task` with `runner`, and the facts that write both
-/// versions. The task version links the runner version, so its id
-/// covers the runner's command too.
-fn make_version(task: &Note, runner: &Note) -> Result<(Entity, Vec<Instruction>)> {
-    let (r, mut changes) = freeze(runner, &frozen("runner-version"), None)?;
-    let (t, more) = freeze(task, &frozen("task-version"), Some((RUNNER, Value::Entity(r))))?;
-    changes.extend(more);
-    Ok((t, changes))
-}
-
-/// A version's facts, refused when they no longer hash to its id.
-async fn thaw(vault: &Vault, version: &Entity) -> Result<Note> {
-    let note = note::load(vault, version).await?;
-    let facts: Vec<(String, Value)> =
-        note.facts.iter().flat_map(|(the, vs)| vs.iter().map(move |v| (the.clone(), v.clone()))).collect();
-    if facts.is_empty() || version_id(&facts) != *version {
-        return Err(Error::invalid(format!("version {version} is missing or was altered; deploy again")));
-    }
-    Ok(note)
+/// The task version `version`, refused when its facts no longer hash to its id.
+async fn task_version(vault: &Vault, version: &Entity) -> Result<Option<concepts::TaskVersion>> {
+    let found = vault.members(Query::<concepts::TaskVersion> { this: version.clone().into(), ..Default::default() }).await?;
+    Ok(found.into_iter().find(concepts::TaskVersion::intact))
 }
 
 /// The task and runner a version froze, with the live task's entity, path
@@ -135,12 +104,9 @@ async fn thaw(vault: &Vault, version: &Entity) -> Result<Note> {
 /// runner's. A deleted runner stops the version too.
 async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(Task, Runner)> {
     let altered = || Error::invalid(format!("version {version} is missing or was altered; deploy again"));
-    thaw(vault, version).await?;
-    let v = vault.members(Query::<concepts::TaskVersion> { this: version.clone().into(), ..Default::default() }).await?;
-    let v = v.into_iter().next().ok_or_else(altered)?;
-    thaw(vault, &v.runner.0).await?;
+    let v = task_version(vault, version).await?.ok_or_else(altered)?;
     let r = vault.members(Query::<concepts::RunnerVersion> { this: v.runner.0.clone().into(), ..Default::default() }).await?;
-    let r = r.into_iter().next().ok_or_else(altered)?;
+    let r = r.into_iter().find(concepts::RunnerVersion::intact).ok_or_else(altered)?;
     let source = runner::of(vault, &r.source.0).await?.ok_or_else(|| Error::invalid("its runner was deleted"))?;
     let task = Task {
         this: live.this.clone(),
@@ -330,7 +296,7 @@ pub async fn apply(vault: &Vault, plan: &[Deploy]) -> Result<Vec<String>> {
         }
         let mut s = state(vault, &entity).await?.unwrap_or(State { enabled_at: now_ms(), ..Default::default() });
         let old_when = match value::entity(&s.version) {
-            Ok(v) if !s.version.is_empty() => thaw(vault, &v).await.ok().and_then(|n| n.text(WHEN).map(str::to_string)),
+            Ok(v) if !s.version.is_empty() => task_version(vault, &v).await?.and_then(|v| v.when.map(|w| w.0)),
             _ => None,
         };
         if s.version.is_empty() || old_when != d.when {
@@ -795,3 +761,4 @@ pub async fn runs(vault: &Vault, href: &str) -> Result<Vec<Note>> {
     out.sort_by_key(|n| std::cmp::Reverse(n.path().unwrap_or_default().to_string()));
     Ok(out)
 }
+
