@@ -3,6 +3,10 @@
 use dialog_query::{Attribute, Concept, Entity};
 
 use crate::concepts::{note, version};
+use std::path::Path as FsPath;
+
+use crate::error::Result;
+use crate::runner::parse_duration;
 
 /// The runner that executes this task
 #[derive(Attribute, Clone, PartialEq)]
@@ -52,4 +56,22 @@ pub struct TaskVersion {
     pub prompt: Prompt,
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
+}
+
+/// What a task's type can't say: `every` is a duration. `check` runs when
+/// a task is loaded, so a task that reaches the scheduler parses.
+impl Task {
+    pub fn every_secs(&self) -> Result<u64> {
+        parse_duration(&self.every.0)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.every_secs().map(|_| ())
+    }
+
+    /// Where its receipts go: `runs/<path without extension>/`.
+    pub fn runs_prefix(&self) -> String {
+        let stem = FsPath::new(&self.path.0).with_extension("");
+        format!("runs/{}/", stem.to_string_lossy())
+    }
 }

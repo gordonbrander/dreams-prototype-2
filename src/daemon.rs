@@ -25,8 +25,9 @@ async fn shutdown() {
 pub async fn run(vault: &Vault, interval: Duration, poll: Duration) -> Result<()> {
     let mut stop = Box::pin(shutdown());
     tracing::info!(vault = %vault.dir.display(), ?interval, ?poll, "daemon started");
+    let mut watches = task::Watches::default();
     loop {
-        match task::tick(vault).await {
+        match task::tick_with(vault, &mut watches).await {
             Ok(r) if !r.fired.is_empty() || !r.errors.is_empty() => tracing::info!(fired = ?r.fired, errors = ?r.errors, "tick"),
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "tick failed"),

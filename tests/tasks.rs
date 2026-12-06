@@ -131,12 +131,14 @@ async fn a_when_query_fires_on_new_rows_but_not_on_the_tasks_own_writes() {
     put(&v, "notes/old.md", Some("[[old-missing.md]]"), &[]).await;
     setup(&v, "1s", Some(DANGLING)).await;
     deploy(&v).await;
+    // As the daemon does: the when query stands between ticks.
+    let mut watches = task::Watches::default();
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(task::tick(&v).await.unwrap().fired.is_empty(), "rows seen at deploy don't fire");
+    assert!(task::tick_with(&v, &mut watches).await.unwrap().fired.is_empty(), "rows seen at deploy don't fire");
 
     put(&v, "notes/new.md", Some("see [[new-missing.md]]"), &[]).await;
-    let report = task::tick(&v).await.unwrap();
+    let report = task::tick_with(&v, &mut watches).await.unwrap();
     assert_eq!(report.fired.len(), 1, "{report:?}");
     let run = task::runs(&v, "tasks/t.json").await.unwrap().remove(0);
     let prompt = run.text(note::CONTENT).unwrap();
@@ -148,11 +150,11 @@ async fn a_when_query_fires_on_new_rows_but_not_on_the_tasks_own_writes() {
     let agent = Vault::open_as(&s.0, &entity.to_string()).await.unwrap();
     put(&agent, "notes/mine.md", Some("[[mine-missing.md]]"), &[]).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(task::tick(&v).await.unwrap().fired.is_empty(), "own writes don't wake the task");
+    assert!(task::tick_with(&v, &mut watches).await.unwrap().fired.is_empty(), "own writes don't wake the task");
 
     // Someone else's write still does.
     put(&v, "notes/other.md", Some("[[other-missing.md]]"), &[]).await;
-    assert_eq!(task::tick(&v).await.unwrap().fired.len(), 1);
+    assert_eq!(task::tick_with(&v, &mut watches).await.unwrap().fired.len(), 1);
 }
 
 #[tokio::test]

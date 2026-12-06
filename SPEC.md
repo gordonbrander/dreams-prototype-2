@@ -607,7 +607,7 @@ laptop-2$ dreams remote add origin /Volumes/nas/dreams   # picks the delegation 
 - **Push is compare-and-swap.** `sync` pulls first; a rejected push pulls and pushes again (three tries).
 - **Pull merges.** Concurrent edits become conflicts (§6), not errors.
 - **Automatic sync.** The daemon syncs after every tick when a remote is configured.
-- **Remote records.** Which remotes each space has lives in the local repository (`dreams.remote/*`), per device.
+- **Remote records.** Which remotes each space has is Dialog's own record, per device: the upstreams of the space's `main`, and a contact named `<space>-<name>` for each. `remote rm` unsets the upstream. Two remotes of one space that hold the same repository are one Dialog contact with two addresses, tried in turn.
 - **Remote types.** A location is one of:
   - a folder (a NAS or a Syncthing'd directory: the "gloves" default);
   - `s3://<bucket>?endpoint=<url>&region=<r>&path-style=true`, S3 or R2, with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` saved into the peer's sealed site secrets;
@@ -635,7 +635,7 @@ A published note is a snapshot with the same entity id; `publish` again updates 
 dreams peer add alice /shared/alice-public
 ```
 
-**Petnames** are recorded with the remote in the local repository (`dreams.remote/name`), per device, because the delegation that makes a replica readable is per device too.
+**Petnames** are the names of the remotes of `peer-<petname>` spaces, recorded by Dialog per device, because the delegation that makes a replica readable is per device too.
 
 **`dreams://` URIs:**
 

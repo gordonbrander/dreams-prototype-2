@@ -19,6 +19,7 @@ pub mod feed_item;
 pub mod skill;
 pub mod prompt;
 pub mod bookmark;
+pub mod deploy;
 
 pub use note::Note;
 pub use task::{Task, TaskVersion};

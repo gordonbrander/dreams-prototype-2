@@ -153,6 +153,19 @@ async fn every_recipe_in_the_dialog_skill_runs() {
          "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}}],
         "reduce": {"count": {"apply": "count", "of": {"?": {"name": "note"}}}}}), 100).await.unwrap();
     assert!(counts.contains(&json!({"tag": "dream", "count": 2}).as_object().unwrap().clone()), "{counts:?}");
+
+    // Dialog's folds, by the names agents use.
+    let fold = |apply: &str| json!({"deduce": {"find": ["tag", "out"]}, "when": [
+        {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}},
+        {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
+         "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}],
+        "reduce": {"out": {"apply": apply, "of": {"?": {"name": "path"}}}}});
+    let dream = |rows: Vec<dreams::notation::Row>| rows.into_iter().find(|r| r["tag"] == "dream").map(|r| r["out"].clone());
+    assert_eq!(dream(query(&v, &fold("count-distinct"), 100).await.unwrap()), Some(json!(2)));
+    assert_eq!(dream(query(&v, &fold("max"), 100).await.unwrap()), Some(json!("notes/sleep.md")));
+    let err = query(&v, &fold("median"), 100).await.unwrap_err().to_string();
+    assert!(err.contains("unknown fold"), "{err}");
 }
 
 fn query_tag(tag: &str) -> Json {
@@ -406,4 +419,31 @@ async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
     let s = dreams::skill::find(&v, "skill://dreams/SKILL.md").await.unwrap().unwrap();
     assert!(s.text().ends_with("newer"), "{}", s.text());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_subscription_rereads_only_when_a_write_touches_what_it_reads() {
+    let s = Sandbox::new();
+    let v = Vault::open(&s.0).await.unwrap();
+    write(&v, "a.md", "a", &["dream"]).await;
+    let (_, rule) = dreams::notation::prepare(&v, &query_tag("dream")).await.unwrap();
+    let mut sub = v.subscribe(rule);
+    assert!(v.poll(&mut sub).await.unwrap(), "the first poll reads");
+    assert_eq!(sub.results().len(), 1);
+    assert!(!v.poll(&mut sub).await.unwrap(), "nothing moved");
+    v.write_unstamped(vec![dreams::vault::assert(
+        &dialog_artifacts::Entity::new().unwrap(),
+        "dreams.feed/url",
+        dialog_artifacts::Value::String("https://example.com".into()),
+        dialog_artifacts::Pick::Last,
+    )
+    .unwrap()])
+    .await
+    .unwrap();
+    assert!(!v.poll(&mut sub).await.unwrap(), "a write the query doesn't read is free");
+    write(&v, "c.md", "c", &[]).await;
+    assert!(!v.poll(&mut sub).await.unwrap(), "nor is a note without the tag");
+    write(&v, "b.md", "b", &["dream"]).await;
+    assert!(v.poll(&mut sub).await.unwrap());
+    assert_eq!(sub.results().len(), 2);
 }

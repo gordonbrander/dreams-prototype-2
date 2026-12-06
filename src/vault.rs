@@ -12,16 +12,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dialog_artifacts::selector::Constrained;
 use dialog_artifacts::history::HistorySelector;
 use dialog_artifacts::{Artifact, ArtifactSelector, Changes, Entity, Instruction, Pick, Value};
+use dialog_repository::schema::EntityExt as _;
 use dialog_capability::Subject;
 use dialog_credentials::{Credential, SignerCredential, VerifierCredential};
 use dialog_effects::credential::prelude::*;
+use dialog_effects::MethodExt as _;
+use dialog_effects::peer::prelude::{PeersExt as _, WritePeersExt as _};
 use dialog_remote_fs::FsAddress;
 use dialog_storage::provider::FileSystem;
 use dialog_storage::resource::Resource as _;
 use dialog_effects::storage::{Directory, Location};
 use dialog_peer::{Allowance, OpenCredential, Peer, Session, SpaceVaultExt as _};
 use dialog_query::{Application, ConceptConclusion, ConceptQuery, DeductiveRule, Environment, EvaluationError, Match, Output as _, Scope, Selection};
-use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, contact};
+use dialog_query::{Query, Term};
+use dialog_repository::schema::{self, DidExt as _};
+use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, Subscription, Upstream, contact};
 use dialog_storage::provider::storage::{CredentialStore, NativeSpace, Storage};
 use dialog_varsig::Principal as _;
 use futures_util::TryStreamExt as _;
@@ -201,6 +206,73 @@ impl Vault {
         Ok(target)
     }
 
+    /// The remotes this space's `main` syncs with, as Dialog tracks them:
+    /// one per address, by the name `add_remote` gave the contact.
+    pub async fn remotes(&self) -> Result<Vec<Tracked>> {
+        let prefix = format!("{}-", self.space);
+        let mut out = Vec::new();
+        for upstream in self.vault.pulls().iter() {
+            let Upstream::Remote { remote, .. } = upstream else { continue };
+            let label = self.contact_name(remote.peer()).await?;
+            let name = label.strip_prefix(&prefix).unwrap_or(&label).to_string();
+            for address in remote.addresses() {
+                out.push(Tracked { name: name.clone(), location: address_text(address), repository: remote.did().to_string() });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stop syncing with the remote `name`: this space's `main` no longer
+    /// pulls from or pushes to it. `false` when there is no such remote.
+    pub async fn remove_remote(&self, name: &str) -> Result<bool> {
+        let label = format!("{}-{name}", self.space);
+        for upstream in self.vault.pulls().iter() {
+            let Upstream::Remote { remote, branch, .. } = upstream else { continue };
+            if self.contact_name(remote.peer()).await? != label {
+                continue;
+            }
+            let target = remote.branch(branch.as_str()).open().perform(&self.env).await.map_err(Error::dialog)?;
+            self.vault.unset_upstream(target).perform(&self.env).await.map_err(Error::dialog)?;
+            // Forget the contact too: a later remote of the same repository
+            // is the same contact, and must not inherit its old addresses.
+            let peers = Subject::from(self.env.home().clone()).writer().peers();
+            for address in remote.addresses() {
+                let encoded = dialog_repository::peer_address(address).map_err(Error::dialog)?;
+                peers.clone().remove_address(remote.peer().clone(), encoded).perform(&self.env).await.map_err(Error::dialog)?;
+            }
+            peers.remove_name(remote.peer().clone()).perform(&self.env).await.map_err(Error::dialog)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The name this device knows a peer by: Dialog's `Contact` record.
+    async fn contact_name(&self, peer: &Entity) -> Result<String> {
+        let state = self.peer.state();
+        state.refresh(&self.env).await.map_err(Error::dialog)?;
+        let query = Query::<schema::Contact> { this: peer.clone().into(), name: Term::var("name") };
+        let rows = state.query().select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))?;
+        Ok(rows.into_iter().next().map(|c| c.name.0).unwrap_or_default())
+    }
+
+    /// The names of the spaces this device keeps, from Dialog's records.
+    pub async fn spaces(&self) -> Result<Vec<String>> {
+        let state = self.peer.state();
+        state.refresh(&self.env).await.map_err(Error::dialog)?;
+        let query = Query::<schema::Space> {
+            this: Term::var("this"),
+            peer: self.peer.did().this().into(),
+            repository: Term::var("repository"),
+            name: Term::var("name"),
+            address: Term::var("address"),
+        };
+        let rows = state.query().select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))?;
+        let mut names: Vec<String> = rows.into_iter().map(|s| s.name.0).collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     /// Pull the upstream's changes into the vault. `true` when any came.
     pub async fn pull(&self) -> Result<bool> {
         self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
@@ -335,6 +407,12 @@ impl Vault {
         self.vault.select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))
     }
 
+    /// Every member of a concept in the local repository.
+    pub async fn local_members<Q: Application + 'static>(&self, query: Q) -> Result<Vec<Q::Conclusion>> {
+        self.local.refresh(&self.env).await.map_err(Error::dialog)?;
+        self.local.select(query).perform(&self.env).try_vec().await.map_err(|e| Error::query(e, None))
+    }
+
     /// Run a concept query, with `rule` layered over the vault for this
     /// query only when given (SPEC §8.3).
     pub async fn select(&self, query: ConceptQuery, rule: Option<DeductiveRule>) -> Result<Vec<ConceptConclusion>> {
@@ -351,7 +429,21 @@ impl Vault {
     /// fields back per entity and loses which values went together.
     pub async fn solve(&self, rule: DeductiveRule) -> Result<Vec<Match>> {
         self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
-        dialog_query::Output::try_vec(self.vault.select(Body(rule)).perform(&self.env)).await.map_err(|e| Error::query(e, None))
+        let found = dialog_query::Output::try_vec(self.vault.select(Body(rule)).perform(&self.env)).await;
+        Ok(found.map_err(|e| Error::query(e, None))?.into_iter().map(|s| s.row).collect())
+    }
+
+    /// A standing query over `rule`'s body: polled, it says whether its
+    /// bindings may have changed, and costs nothing when no write touched
+    /// what it reads.
+    pub fn subscribe(&self, rule: DeductiveRule) -> Subscription<Body> {
+        self.vault.subscribe(Body(rule))
+    }
+
+    /// Bring `sub` up to the vault's head. `true` when it re-read anything.
+    pub async fn poll(&self, sub: &mut Subscription<Body>) -> Result<bool> {
+        self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
+        Ok(sub.poll(&self.env).await.map_err(|e| Error::query(e, None))?.is_some())
     }
 
     /// Install a deductive rule: it is stored as facts and syncs.
@@ -384,10 +476,23 @@ impl Vault {
 
 /// A rule's body as a query whose conclusions are its raw bindings.
 #[derive(Clone)]
-struct Body(DeductiveRule);
+pub struct Body(DeductiveRule);
+
+/// One binding of a rule's body, hung on its `this`.
+#[derive(Clone, PartialEq)]
+pub struct Solution {
+    pub this: Entity,
+    pub row: Match,
+}
+
+impl dialog_query::Conclusion for Solution {
+    fn this(&self) -> &Entity {
+        &self.this
+    }
+}
 
 impl Application for Body {
-    type Conclusion = Match;
+    type Conclusion = Solution;
 
     fn evaluate<'a, E, M: Selection + 'a>(self, selection: M, env: &'a E) -> impl Selection + 'a
     where
@@ -396,8 +501,13 @@ impl Application for Body {
         self.0.plan(&Environment::new()).evaluate(selection, env)
     }
 
-    fn realize(&self, input: Match) -> std::result::Result<Match, EvaluationError> {
-        Ok(input)
+    fn realize(&self, row: Match) -> std::result::Result<Solution, EvaluationError> {
+        let this = match row.lookup(&Term::<dialog_query::Any>::var("this")) {
+            Ok(dialog_query::Binding::Present(Value::Entity(e))) => e,
+            // A rule with no `this` hangs every row on one entity.
+            _ => Entity::of(&("dreams", "row")),
+        };
+        Ok(Solution { this, row })
     }
 }
 
@@ -469,5 +579,30 @@ impl Backoff {
         tokio::time::sleep(self.wait).await;
         self.wait *= 2;
         branch.refresh(env).await.map_err(Error::dialog)
+    }
+}
+
+/// A remote as Dialog tracks it.
+pub struct Tracked {
+    pub name: String,
+    pub location: String,
+    pub repository: String,
+}
+
+/// An address as a person writes it: a folder, `s3://…`, or `ucan+…`.
+fn address_text(address: &SiteAddress) -> String {
+    match address {
+        SiteAddress::Fs(fs) => match &fs.location().directory {
+            Directory::At(path) => path.clone(),
+            other => format!("{other:?}"),
+        },
+        SiteAddress::S3(a) => format!(
+            "s3://{}?endpoint={}&region={}{}",
+            a.bucket(),
+            a.endpoint().as_str().trim_end_matches('/'),
+            a.region(),
+            if a.path_style() { "&path-style=true" } else { "" }
+        ),
+        SiteAddress::Ucan(u) => format!("ucan+{}", u.endpoint),
     }
 }
