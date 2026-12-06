@@ -1,9 +1,9 @@
 //! Conflicts: what a sync merge leaves, found, merged and settled.
 
-use dialog_artifacts::{Artifact, Instruction, Pick, Value};
 use dreams::note::{self, CONTENT, Put};
+use dreams::peer;
 use dreams::resolve::{self, Reply};
-use dreams::vault::{self, Vault};
+use dreams::vault::Vault;
 
 struct Dir(std::path::PathBuf);
 
@@ -13,27 +13,58 @@ impl Drop for Dir {
     }
 }
 
-/// What a sync of two devices' edits leaves: the shared value retracted
-/// by both, and both new values asserted.
-async fn merged_edits(v: &Vault, path: &str, base: &str, ours: &str, theirs: &str) {
-    let put = Put { path: Some(path.into()), content: Some(base.into()), ..Default::default() };
-    let e = note::put(v, put, false).await.unwrap();
-    let relation = vault::relation(CONTENT).unwrap();
-    v.write(vec![
-        Instruction::Retract(Artifact { the: relation, of: e.clone(), is: Value::String(base.into()), cause: None }),
-        vault::assert(&e, CONTENT, Value::String(ours.into()), Pick::All).unwrap(),
-        vault::assert(&e, CONTENT, Value::String(theirs.into()), Pick::All).unwrap(),
-    ])
-    .await
-    .unwrap();
+fn content(path: &str, text: &str) -> Put {
+    Put { path: Some(path.into()), content: Some(text.into()), ..Default::default() }
 }
 
-#[tokio::test]
-async fn content_conflicts_merge_by_lines_or_take_edits_and_then_disappear() {
+/// Two devices that sync through a folder, as `tests/sync.rs` sets them up.
+async fn devices(base: &std::path::Path) -> (Vault, Vault) {
+    let (a_dir, b_dir, remote) = (base.join("a"), base.join("b"), base.join("remote"));
+    drop((Vault::open(&a_dir).await.unwrap(), Vault::open(&b_dir).await.unwrap()));
+    let (a, b) = (Vault::open(&a_dir).await.unwrap(), Vault::open(&b_dir).await.unwrap());
+    peer::add_remote(&a, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap();
+    a.push().await.unwrap();
+    peer::device_add(&a, &b.device()).await.unwrap();
+    peer::add_remote(&b, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap();
+    (a, b)
+}
+
+/// Each `(path, base, ours, theirs)`: A writes `base`, B pulls it, then A
+/// writes `ours` and B `theirs` without seeing each other, and they sync.
+async fn merged_edits(a: &Vault, b: &Vault, edits: &[(&str, &str, &str, &str)]) {
+    for (path, base, _, _) in edits {
+        note::put(a, content(path, base), false).await.unwrap();
+    }
+    a.push().await.unwrap();
+    b.pull().await.unwrap();
+    for (path, _, ours, theirs) in edits {
+        note::put(a, content(path, ours), false).await.unwrap();
+        note::put(b, content(path, theirs), false).await.unwrap();
+    }
+    a.push().await.unwrap();
+    b.pull().await.unwrap();
+    b.push().await.unwrap();
+    a.pull().await.unwrap();
+}
+
+#[test]
+fn content_conflicts_merge_by_lines_or_take_edits_and_then_disappear() {
+    std::thread::Builder::new()
+        .stack_size(dreams::cli::STACK)
+        .spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(conflicts()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn conflicts() {
     let d = Dir(std::env::temp_dir().join(format!("dreams-conflicts-{}", uuid::Uuid::now_v7())));
-    let v = Vault::open(&d.0).await.unwrap();
-    merged_edits(&v, "notes/clean.md", "one\ntwo\nthree\n", "ONE\ntwo\nthree\n", "one\ntwo\nTHREE\n").await;
-    merged_edits(&v, "notes/marked.md", "one\n", "one\na\n", "one\nb\n").await;
+    let (v, b) = devices(&d.0).await;
+    merged_edits(&v, &b, &[
+        ("notes/clean.md", "one\ntwo\nthree\n", "ONE\ntwo\nthree\n", "one\ntwo\nTHREE\n"),
+        ("notes/marked.md", "one\n", "one\na\n", "one\nb\n"),
+    ])
+    .await;
 
     let all = resolve::list(&v, &[CONTENT.to_string()]).await.unwrap();
     let paths: Vec<_> = all.iter().map(|c| c.path.as_deref().unwrap()).collect();

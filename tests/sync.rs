@@ -53,7 +53,8 @@ async fn sync_and_conflict() {
     assert!(b.pull().await.unwrap());
     assert_eq!(note::get(&b, "notes/x.md").await.unwrap().text(CONTENT), Some("one\n"));
 
-    // Both edit without seeing each other.
+    // Both edit without seeing each other; A twice.
+    note::put(&a, content("notes/x.md", "one\nfirst from a\n"), false).await.unwrap();
     note::put(&a, content("notes/x.md", "one\nfrom a\n"), false).await.unwrap();
     note::put(&b, content("notes/x.md", "one\nfrom b\n"), false).await.unwrap();
     a.push().await.unwrap();
@@ -66,6 +67,7 @@ async fn sync_and_conflict() {
         let conflicts = resolve::list(v, &[CONTENT.to_string()]).await.unwrap();
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert_eq!(conflicts[0].values.len(), 2);
+        assert_eq!(conflicts[0].ancestor, Some(serde_json::json!("one\n")), "the value both edits replaced");
     }
 
     // A publishes; B follows A's public folder under a petname and links to it.

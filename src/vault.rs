@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dialog_artifacts::selector::Constrained;
-use dialog_artifacts::history::HistorySelector;
+use dialog_artifacts::history::{HistorySelector, Record, Version};
 use dialog_artifacts::{Artifact, ArtifactSelector, Changes, Entity, Instruction, Pick, Value};
 use dialog_repository::schema::EntityExt as _;
 use dialog_capability::Subject;
@@ -460,8 +460,19 @@ impl Vault {
 
     /// Every value `the` of `of` has held, oldest first, with whether it
     /// was asserted or retracted.
-    // ponytail: scans the whole history region; filter by key range if Dialog exposes one.
     pub async fn history(&self, of: &Entity, the: Option<&str>) -> Result<Vec<(String, bool, Value)>> {
+        Ok(self
+            .records(of, the)
+            .await?
+            .into_iter()
+            .map(|(_, r)| (r.claim().the.to_string(), r.is_assertion(), r.claim().is.clone()))
+            .collect())
+    }
+
+    /// The history records of `of` (of its `the`, when given), oldest
+    /// first, each with the version that recorded it.
+    // ponytail: scans the whole history region; filter by key range if Dialog exposes one.
+    pub async fn records(&self, of: &Entity, the: Option<&str>) -> Result<Vec<(Version, Record)>> {
         self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
         let the = the.map(relation).transpose()?;
         let history = self.vault.history(&self.env);
@@ -469,7 +480,6 @@ impl Vault {
         Ok(records
             .into_iter()
             .filter(|(_, r)| &r.claim().of == of && the.as_ref().is_none_or(|t| &r.claim().the == t))
-            .map(|(_, r)| (r.claim().the.to_string(), r.is_assertion(), r.claim().is.clone()))
             .collect())
     }
 }
