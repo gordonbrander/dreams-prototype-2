@@ -10,10 +10,12 @@
 //! running until the next deploy. Each run writes a receipt, a Run entity
 //! linking the version that ran, which syncs.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use dialog_artifacts::{ArtifactSelector, Changes, Entity, Instruction, Pick, Value};
+use dialog_repository::Subscription;
 use dialog_repository::schema::EntityExt as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,7 @@ use crate::note::{self, Note, Put};
 use crate::runner::{self, Context, Outcome, Runner};
 use crate::text::truncate_bytes;
 use crate::value::{self, to_json};
-use crate::vault::{self, Vault, assert, now_ms};
+use crate::vault::{self, Body, Vault, assert, now_ms};
 
 pub const RUNNER: &str = "dreams.task/runner";
 pub const EVERY: &str = "dreams.task/every";
@@ -366,11 +368,49 @@ pub async fn request_run(vault: &Vault, href: &str) -> Result<()> {
 // ---- evaluation -----------------------------------------------------------
 
 /// A `when` query's rows, sorted so that two runs compare.
+/// `when`'s rows now, run once.
 async fn rows(vault: &Vault, when: &str) -> Result<Vec<Json>> {
-    let mut rows: Vec<Json> =
-        notation::query(vault, &Json::String(when.into()), MAX_LIMIT).await?.into_iter().map(Json::Object).collect();
+    let rows = notation::query(vault, &Json::String(when.into()), MAX_LIMIT).await?;
+    Ok(sorted(rows))
+}
+
+fn sorted(rows: Vec<notation::Row>) -> Vec<Json> {
+    let mut rows: Vec<Json> = rows.into_iter().map(Json::Object).collect();
     rows.sort_by_key(|r| r.to_string());
-    Ok(rows)
+    rows
+}
+
+/// The `when` queries the scheduler keeps standing: one Dialog
+/// subscription per task. A poll that finds no write touching what a query
+/// reads reuses its rows; a fresh `Watches` runs every query in full.
+#[derive(Default)]
+pub struct Watches(HashMap<Entity, Watch>);
+
+struct Watch {
+    when: String,
+    plan: notation::Plan,
+    sub: Subscription<Body>,
+    rows: Vec<Json>,
+}
+
+impl Watches {
+    async fn rows(&mut self, vault: &Vault, task: &Entity, when: &str) -> Result<Vec<Json>> {
+        if self.0.get(task).is_none_or(|w| w.when != when) {
+            let (plan, rule) = notation::prepare(vault, &Json::String(when.into())).await?;
+            let watch = Watch { when: when.into(), plan, sub: vault.subscribe(rule), rows: Vec::new() };
+            self.0.insert(task.clone(), watch);
+        }
+        let w = self.0.get_mut(task).expect("inserted above");
+        let moved = tokio::time::timeout(notation::TIMEOUT, vault.poll(&mut w.sub)).await.map_err(|_| notation::too_long());
+        if moved.and_then(|m| m).inspect_err(|_| {
+            self.0.remove(task);
+        })? {
+            let w = self.0.get_mut(task).expect("kept");
+            let matches = w.sub.results().iter().map(|s| s.row.clone()).collect();
+            w.rows = sorted(notation::finish(&w.plan, matches, MAX_LIMIT).await?);
+        }
+        Ok(self.0[task].rows.clone())
+    }
 }
 
 /// Everything `task list` shows and `tick` decides on.
@@ -435,6 +475,10 @@ async fn written_by(vault: &Vault, row: &Json, session: &str) -> Result<bool> {
 }
 
 pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evaluation> {
+    evaluate_with(vault, &mut Watches::default(), entity, now).await
+}
+
+async fn evaluate_with(vault: &Vault, watches: &mut Watches, entity: &Entity, now: u64) -> Result<Evaluation> {
     let note = note::load(vault, entity).await?;
     if note.facts.is_empty() {
         return Err(Error::not_found(entity.to_string()));
@@ -479,7 +523,7 @@ pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evalua
             && error.is_none()
             && (time_due || s.requested)
         {
-            match rows(vault, when).await {
+            match watches.rows(vault, entity, when).await {
                 Ok(now_rows) => {
                     for r in now_rows.iter().filter(|r| !s.rows.contains(r)) {
                         if s.session.is_empty() || !written_by(vault, r, &s.session).await? {
@@ -681,11 +725,16 @@ pub struct TickReport {
 
 /// One pass over every task. Sequential; one failure never stops the others.
 pub async fn tick(vault: &Vault) -> Result<TickReport> {
+    tick_with(vault, &mut Watches::default()).await
+}
+
+/// `tick`, keeping the `when` queries standing in `watches` between ticks.
+pub async fn tick_with(vault: &Vault, watches: &mut Watches) -> Result<TickReport> {
     let mut report = TickReport::default();
     let now = now_ms();
     for entity in entities(vault).await? {
         recover(vault, &entity).await?;
-        let eval = match evaluate(vault, &entity, now).await {
+        let eval = match evaluate_with(vault, watches, &entity, now).await {
             Ok(e) if e.due => e,
             Ok(_) => continue,
             Err(e) => {

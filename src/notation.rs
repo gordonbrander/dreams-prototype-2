@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use dialog_artifacts::Value;
-use dialog_query::{Aggregator, Any, Binding, DeductiveRuleDescriptor, Match, Reduce, ReduceEntry, Term};
+use dialog_query::{Aggregator, Any, Binding, DeductiveRule, DeductiveRuleDescriptor, Match, Reduce, ReduceEntry, Term};
 use serde_json::{Map, Value as Json, json};
 
 use crate::concepts;
@@ -24,25 +24,38 @@ use crate::vault::Vault;
 
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type Row = Map<String, Json>;
 
 /// Run `rule` once against the vault and return at most `limit` rows.
 pub async fn query(vault: &Vault, rule: &Json, limit: usize) -> Result<Vec<Row>> {
+    let (plan, compiled) = prepare(vault, rule).await?;
+    let matches = tokio::time::timeout(TIMEOUT, vault.solve(compiled)).await.map_err(|_| too_long())??;
+    finish(&plan, matches, limit).await
+}
+
+pub fn too_long() -> Error {
+    Error::query("the query ran longer than 5 s", Some("bind more of its terms to constants"))
+}
+
+/// `rule`, planned and compiled: what to run, and how to read its rows.
+pub async fn prepare(vault: &Vault, rule: &Json) -> Result<(Plan, DeductiveRule)> {
     let rule = parse(rule)?;
     let concepts = resolve_concepts(vault, &rule).await?;
     let plan = plan(rule, &concepts)?;
     let compiled = plan.descriptor.clone().compile().map_err(|e| Error::query(&e, hint(&e.to_string())))?;
-    let matches = tokio::time::timeout(TIMEOUT, vault.solve(compiled))
-        .await
-        .map_err(|_| Error::query("the query ran longer than 5 s", Some("bind more of its terms to constants")))??;
+    Ok((plan, compiled))
+}
 
+/// The rows of `matches`, the bindings of a planned rule's body: distinct,
+/// folded when the rule reduces, at most `limit`.
+pub async fn finish(plan: &Plan, matches: Vec<Match>, limit: usize) -> Result<Vec<Row>> {
     // Distinct rows: one derivation of a row counts once.
     let mut seen = HashSet::new();
     let matches: Vec<Match> = matches.into_iter().filter(|m| seen.insert(Json::Object(read(m, &plan.read)).to_string())).collect();
     let mut out = match &plan.reduce {
-        Some(reduce) => fold(matches, &plan, reduce).await?,
+        Some(reduce) => fold(matches, plan, reduce).await?,
         None => matches.iter().map(|m| project(read(m, &plan.read), &plan.columns)).collect(),
     };
     out.truncate(limit);

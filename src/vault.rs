@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dialog_artifacts::selector::Constrained;
 use dialog_artifacts::history::HistorySelector;
 use dialog_artifacts::{Artifact, ArtifactSelector, Changes, Entity, Instruction, Pick, Value};
+use dialog_repository::schema::EntityExt as _;
 use dialog_capability::Subject;
 use dialog_credentials::{Credential, SignerCredential, VerifierCredential};
 use dialog_effects::credential::prelude::*;
@@ -23,7 +24,7 @@ use dialog_peer::{Allowance, OpenCredential, Peer, Session, SpaceVaultExt as _};
 use dialog_query::{Application, ConceptConclusion, ConceptQuery, DeductiveRule, Environment, EvaluationError, Match, Output as _, Scope, Selection};
 use dialog_query::{Query, Term};
 use dialog_repository::schema::{self, DidExt as _};
-use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, Upstream, contact};
+use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, Subscription, Upstream, contact};
 use dialog_storage::provider::storage::{CredentialStore, NativeSpace, Storage};
 use dialog_varsig::Principal as _;
 use futures_util::TryStreamExt as _;
@@ -418,7 +419,21 @@ impl Vault {
     /// fields back per entity and loses which values went together.
     pub async fn solve(&self, rule: DeductiveRule) -> Result<Vec<Match>> {
         self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
-        dialog_query::Output::try_vec(self.vault.select(Body(rule)).perform(&self.env)).await.map_err(|e| Error::query(e, None))
+        let found = dialog_query::Output::try_vec(self.vault.select(Body(rule)).perform(&self.env)).await;
+        Ok(found.map_err(|e| Error::query(e, None))?.into_iter().map(|s| s.row).collect())
+    }
+
+    /// A standing query over `rule`'s body: polled, it says whether its
+    /// bindings may have changed, and costs nothing when no write touched
+    /// what it reads.
+    pub fn subscribe(&self, rule: DeductiveRule) -> Subscription<Body> {
+        self.vault.subscribe(Body(rule))
+    }
+
+    /// Bring `sub` up to the vault's head. `true` when it re-read anything.
+    pub async fn poll(&self, sub: &mut Subscription<Body>) -> Result<bool> {
+        self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
+        Ok(sub.poll(&self.env).await.map_err(|e| Error::query(e, None))?.is_some())
     }
 
     /// Install a deductive rule: it is stored as facts and syncs.
@@ -451,10 +466,23 @@ impl Vault {
 
 /// A rule's body as a query whose conclusions are its raw bindings.
 #[derive(Clone)]
-struct Body(DeductiveRule);
+pub struct Body(DeductiveRule);
+
+/// One binding of a rule's body, hung on its `this`.
+#[derive(Clone, PartialEq)]
+pub struct Solution {
+    pub this: Entity,
+    pub row: Match,
+}
+
+impl dialog_query::Conclusion for Solution {
+    fn this(&self) -> &Entity {
+        &self.this
+    }
+}
 
 impl Application for Body {
-    type Conclusion = Match;
+    type Conclusion = Solution;
 
     fn evaluate<'a, E, M: Selection + 'a>(self, selection: M, env: &'a E) -> impl Selection + 'a
     where
@@ -463,8 +491,13 @@ impl Application for Body {
         self.0.plan(&Environment::new()).evaluate(selection, env)
     }
 
-    fn realize(&self, input: Match) -> std::result::Result<Match, EvaluationError> {
-        Ok(input)
+    fn realize(&self, row: Match) -> std::result::Result<Solution, EvaluationError> {
+        let this = match row.lookup(&Term::<dialog_query::Any>::var("this")) {
+            Ok(dialog_query::Binding::Present(Value::Entity(e))) => e,
+            // A rule with no `this` hangs every row on one entity.
+            _ => Entity::of(&("dreams", "row")),
+        };
+        Ok(Solution { this, row })
     }
 }
 

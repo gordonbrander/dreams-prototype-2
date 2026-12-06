@@ -63,7 +63,7 @@ task::tick                                    src/task.rs  ◄──────
    └─ after all tasks: write dreams.scheduler/last-tick (local)   │
                                                         │         │
 task::evaluate                                         ◄┼─────────┘
-   state  = this device's deploy state (local, never synced):
+   state  = this device's Schedule (a concept in the local repository, never synced):
             version, enabled, last-run, lease-until, requested, rows, session
    which version runs?
      deployed → load_version: TaskVersion + RunnerVersion (hash checked)
@@ -71,6 +71,8 @@ task::evaluate                                         ◄┼──────�
    time_due = now − (last_run or enabled_at) ≥ every
    when query? (only if time_due or requested)
      rows(when) → diff against state.rows → added / removed
+       (the daemon keeps each `when` standing as a Dialog subscription: a poll
+        that finds no write touching what the query reads reuses its rows)
      ignoring rows last written by this task's own session (its own writes don't wake it)
    due = deployed ∧ ¬running(lease) ∧ ¬error
          ∧ (requested ∨ (time_due ∧ (no `when` ∨ rows changed)))
@@ -106,6 +108,7 @@ The child's JSON report becomes the run receipt's content.
 - **Deploy freezes a version.** `task::apply` hashes the task's `every`, `prompt`, `when` and `cwd`, and the runner's `command` and `timeout`, into a content-addressed version entity. It points this device's deploy state at that version. Edits to the notes don't run until the next deploy, and `dreams task list` shows the task as changed until then. `{exe}` is resolved at each run, so a rebuilt binary is picked up without one.
 - **Deploy state is per device.** Version records sync between devices, but the deploy state (enabled, leases, last run, rows) is written with `write_local` / `swap_local`. Each device decides for itself what runs there, and nothing starts on a new device until you deploy it there.
 - **A first deploy doesn't fire on history.** It records the `when` query's current rows as already seen, and the interval starts counting from the deploy. So a freshly deployed task isn't due straight away.
+- **A `when` query stands between ticks.** The daemon keeps one Dialog subscription per task (`task::Watches`). Dialog records which index ranges the query read, so a write outside them costs nothing, and only a write inside them re-runs the query. Subscriptions live in memory: after a restart the first poll reads everything, and the rows are diffed against `state.rows` as always. Dialog has nothing that announces a new head, so the daemon still polls `vault.head()`.
 - **A task's own writes don't wake it.** A run writes as the task's own session, and `evaluate` ignores changed rows last written by that session. A task that edits notes matching its own query doesn't loop.
 - **Runs survive crashes.** A run takes a lease before spawning. If the process dies after writing the receipt, `recover` finishes the bookkeeping on the next tick, without running the task again.
 - **Runs are sequential.** `tick` fires due tasks one after another. A slow agent task delays the others; the runner's timeout (10 minutes by default) is the upper bound.
