@@ -266,3 +266,39 @@ async fn a_feed_that_works_again_forgets_its_failures() {
     let g = feed::feeds(&v, None).await.unwrap().remove(0);
     assert_eq!((g.failures(), g.retry_after()), (0, None));
 }
+
+#[tokio::test]
+async fn seeding_moves_old_urls_to_dreams_http() {
+    let mut dirs = Dirs(vec![]);
+    let dir = std::env::temp_dir().join(format!("dreams-feeds-{}", uuid::Uuid::now_v7()));
+    dirs.0.push(dir.clone());
+    let v = Vault::open(&dir).await.unwrap();
+    let raw = |path: &str, pairs: &[(&str, &str)]| {
+        let mut put = entity::Put::at(path);
+        for (the, value) in pairs {
+            put = put.with(the, entity::Set::text(*value));
+        }
+        put
+    };
+    entity::put(&v, raw("feeds/old.md", &[("dreams.feed/url", "https://example.com/rss"), ("dreams.feed/etag", "\"e1\"")]), true).await.unwrap();
+    entity::put(&v, raw("bookmarks/old.md", &[("dreams.bookmark/url", "https://example.com/page")]), true).await.unwrap();
+    entity::put(&v, raw("items/old.md", &[("dreams.feed-item/url", "https://example.com/post")]), true).await.unwrap();
+    assert!(feed::feeds(&v, None).await.unwrap().is_empty(), "not a feed until migrated");
+
+    dreams::seed::seed(&v).await.unwrap();
+    let feeds = feed::feeds(&v, None).await.unwrap();
+    assert_eq!(feeds.iter().map(|f| f.path()).collect::<Vec<_>>(), ["feeds/old.md"]);
+    let get = |p: &'static str| {
+        let v = &v;
+        async move { entity::get(v, p).await.unwrap() }
+    };
+    let f = get("feeds/old.md").await;
+    assert_eq!(f.text("dreams.http/url"), Some("https://example.com/rss"));
+    assert_eq!(f.text("dreams.http/etag"), Some("\"e1\""));
+    assert!(f.text("dreams.feed/url").is_none() && f.text("dreams.feed/etag").is_none());
+    let b = get("bookmarks/old.md").await;
+    assert_eq!(b.text("dreams.http/url"), Some("https://example.com/page"));
+    assert_eq!(b.text(dreams::entity::CONCEPT), Some("bookmark"));
+    assert_eq!(get("items/old.md").await.text("dreams.http/url"), Some("https://example.com/post"));
+    assert_eq!(dreams::feed::migrate_http(&v).await.unwrap(), 0, "once is enough");
+}

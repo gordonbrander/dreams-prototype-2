@@ -57,6 +57,11 @@ pub struct Session(pub String);
 #[domain("dreams.deploy")]
 pub struct Pending(pub String);
 
+/// Runs in a row that failed; reset by a run that succeeds or gives up
+#[derive(Attribute, Clone, PartialEq)]
+#[domain("dreams.deploy")]
+pub struct Failures(pub u64);
+
 /// This device's schedule for one task. Every field but `task` is
 /// optional, so a schedule written before a field existed still reads.
 #[derive(Concept, Clone, Debug)]
@@ -72,6 +77,7 @@ pub struct Schedule {
     pub rows: Option<Rows>,
     pub session: Option<Session>,
     pub pending: Option<Pending>,
+    pub failures: Option<Failures>,
 }
 
 /// A schedule's entity, derived from its task.
@@ -98,6 +104,7 @@ impl Schedule {
             rows: Some(Rows(serde_json::to_string(&s.rows)?)),
             session: Some(Session(s.session.clone())),
             pending: Some(Pending(pending)),
+            failures: Some(Failures(s.failures)),
         })
     }
 
@@ -115,6 +122,7 @@ impl Schedule {
             rows: if rows.is_empty() { Vec::new() } else { serde_json::from_str(&rows)? },
             session: text(self.session.map(|s| s.0)),
             pending: if pending.is_empty() { None } else { Some(serde_json::from_str(&pending)?) },
+            failures: self.failures.map_or(0, |n| n.0),
         })
     }
 }
@@ -137,6 +145,7 @@ mod tests {
             rows: vec![serde_json::json!({"a": 1})],
             session: "did:key:z".into(),
             pending: Some(Run { run: "runs/t/1.md".into(), started: 4, rows: vec![] }),
+            failures: 2,
         };
         assert_eq!(Schedule::new(&task, &s).unwrap().state().unwrap(), s);
     }

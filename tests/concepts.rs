@@ -154,3 +154,51 @@ async fn an_entity_keeps_the_concept_it_was_last_written_through() {
     let reserved = json!({"description": "x", "with": {"_id": {"the": "me.x/id", "as": "text:"}}});
     assert!(concept::define(&v, "reserved", &reserved).await.is_err());
 }
+
+#[tokio::test]
+async fn feeds_and_bookmarks_share_the_http_url_but_each_names_itself() {
+    let (_s, v) = seeded().await;
+    let url = json!("https://example.com/rss");
+    let feed = concept::put(&v, "feed", Put::at("feeds/x.md").field("url", url.clone()), true).await.unwrap();
+    let bm = concept::put(&v, "bookmark", Put::at("bookmarks/x.md").field("url", url), true).await.unwrap();
+    assert_eq!(v.values(&feed, "dreams.http/url").await.unwrap(), v.values(&bm, "dreams.http/url").await.unwrap());
+
+    // Each concept matches only what is shown as it.
+    let feeds = dreams::feed::feeds(&v, None).await.unwrap();
+    assert_eq!(feeds.iter().map(|f| f.path()).collect::<Vec<_>>(), ["feeds/x.md"], "a bookmark is not pulled");
+    assert!(concept::read(&v, "bookmark", &feed).await.unwrap().is_none());
+    assert!(concept::read(&v, "feed", &bm).await.unwrap().is_none());
+    let q = json!({"find": ["b"], "when": [{"assert": {"concept": "bookmark"}, "where": {"this": {"?": {"name": "b"}}}}]});
+    let rows = dreams::notation::query(&v, &q, 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["b"], json!(bm.to_string()));
+
+    // `_concept` carries the field; it is never a field of its own.
+    let read = concept::read(&v, "feed", &feed).await.unwrap().unwrap();
+    assert_eq!(read["_concept"], "feed");
+    assert!(read.get("concept").is_none(), "{read:?}");
+    let doc = dreams::import::document(&v, &feed, None).await.unwrap().unwrap();
+    assert!(doc.get("concept").is_none() && doc["_concept"] == "feed", "{doc:?}");
+    let err = concept::put(&v, "feed", Put::at("feeds/x.md").field("concept", json!("bookmark")), true).await.unwrap_err();
+    assert!(err.to_string().contains("leave it out"), "{err}");
+}
+
+#[tokio::test]
+async fn a_webhook_reads_its_header_and_body_as_json_and_a_version_freezes_them() {
+    let (_s, v) = seeded().await;
+    let put = Put::at("webhooks/slack.json")
+        .field("url", json!("$SLACK_URL"))
+        .field("header", json!({"Authorization": "Bearer $T"}))
+        .field("body", json!({"text": "*{title}*"}));
+    let e = concept::put(&v, "webhook", put, true).await.unwrap();
+    let read = concept::read(&v, "webhook", &e).await.unwrap().unwrap();
+    assert_eq!(read["body"], json!({"text": "*{title}*"}));
+    assert_eq!(read["header"]["Authorization"], "Bearer $T");
+
+    let hook = dreams::webhook::of(&v, &e).await.unwrap().unwrap();
+    hook.check().unwrap();
+    let version = dreams::concepts::WebhookVersion::of(&hook);
+    assert!(version.intact());
+    let elsewhere = dreams::concepts::WebhookVersion { url: dreams::concepts::http::Url("https://elsewhere".into()), ..version };
+    assert!(!elsewhere.intact(), "a version can't be pointed elsewhere");
+}

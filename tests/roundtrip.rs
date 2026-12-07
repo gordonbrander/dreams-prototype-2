@@ -95,6 +95,6 @@ async fn export_writes_concept_documents_that_import_back() {
     assert_eq!(files(&only).into_iter().map(|(p, _)| p).collect::<Vec<_>>(), ["bookmarks/ex.md"]);
 
     // No longer a bookmark: shown as a note.
-    entity::put(&v, entity::Put { entity: Some(bm.clone()), ..Default::default() }.with("dreams.bookmark/url", Set { values: vec![], pick: dialog_artifacts::Pick::Last }), true).await.unwrap();
+    entity::put(&v, entity::Put { entity: Some(bm.clone()), ..Default::default() }.with("dreams.http/url", Set { values: vec![], pick: dialog_artifacts::Pick::Last }), true).await.unwrap();
     assert_eq!(document(&v, &bm, None).await.unwrap().unwrap()["_concept"], "note");
 }

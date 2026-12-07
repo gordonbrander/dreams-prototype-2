@@ -1,4 +1,4 @@
-//! Feeds (SPEC §11): entities with `dreams.feed/url`, and the html2feed
+//! Feeds (SPEC §11): entities shown as `feed`, with a `dreams.http/url`, and the html2feed
 //! options that turn the URL into items. html2feed reads any URL: a feed,
 //! the feed a page advertises, or one built from the page's links and
 //! sitemap. A pull writes one item entity per item. An item's entity id
@@ -427,11 +427,14 @@ pub struct PullReport {
     pub waiting: Vec<String>,
 }
 
-/// Every member of the Feed concept, or the one `this`, grouped from its rows.
+/// Every member of the Feed concept, or the one `this`, grouped from its
+/// rows. A feed is shown as one: its default concept is `feed`, so a
+/// bookmark or an item with a URL is not pulled.
 async fn members(vault: &Vault, this: Option<Entity>) -> Result<Vec<Feed>> {
+    let concept = || "feed".to_string().into();
     let query = match this {
-        Some(e) => Query::<concepts::Feed> { this: e.into(), ..Default::default() },
-        None => Query::<concepts::Feed>::default(),
+        Some(e) => Query::<concepts::Feed> { this: e.into(), concept: concept(), ..Default::default() },
+        None => Query::<concepts::Feed> { concept: concept(), ..Default::default() },
     };
     let mut rows: BTreeMap<String, Vec<concepts::Feed>> = BTreeMap::new();
     for r in vault.members(query).await? {
@@ -454,6 +457,38 @@ pub async fn feeds(vault: &Vault, only: Option<&str>) -> Result<Vec<Feed>> {
         }
         None => members(vault, None).await,
     }
+}
+
+/// Relations that moved to `dreams.http`, and the default concept each
+/// old one implies (`None` for an item, which isn't self-named).
+const MOVED: [(&str, &str, Option<&str>); 5] = [
+    ("dreams.feed/url", crate::webhook::URL, Some("feed")),
+    ("dreams.feed/etag", "dreams.http/etag", None),
+    ("dreams.feed/last-modified", "dreams.http/last-modified", None),
+    ("dreams.feed-item/url", crate::webhook::URL, None),
+    ("dreams.bookmark/url", crate::webhook::URL, Some("bookmark")),
+];
+
+/// Move feed, item and bookmark facts to the `dreams.http` relations, and
+/// show feeds and bookmarks as themselves, so their concepts match them.
+/// Unstamped: nothing a note shows changed. Returns how many facts moved.
+// ponytail: drop a release after 2026-12, once vaults have migrated.
+pub async fn migrate_http(vault: &Vault) -> Result<usize> {
+    use dialog_artifacts::{ArtifactSelector, Instruction, Pick, Value};
+    let mut changes = Vec::new();
+    let mut moved = 0;
+    for (old, new, concept) in MOVED {
+        for a in vault.claims(ArtifactSelector::new().the(crate::vault::relation(old)?)).await? {
+            changes.push(crate::vault::assert(&a.of, new, a.is.clone(), Pick::Last)?);
+            if let Some(c) = concept {
+                changes.push(crate::vault::assert(&a.of, entity::CONCEPT, Value::String(c.into()), Pick::Last)?);
+            }
+            changes.push(Instruction::Retract(a));
+            moved += 1;
+        }
+    }
+    vault.write_unstamped(changes).await?;
+    Ok(moved)
 }
 
 /// The item entity for `key` of `feed`: the same on every device.

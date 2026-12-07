@@ -370,11 +370,38 @@ dreams runner add runners/claude-fast.json --timeout 5m -- \
 
 The seeded `runners/claude.json` runs Claude Code headless, with its Bash sandbox on and the dreams MCP tools allowed. `codex` and `pi` are the other seeded agents. `runners/feeds.json` is not an agent: it runs `dreams feed pull`.
 
+### Webhooks
+
+A task's runner can be a webhook instead: an HTTP request, described as content. Each run sends one request per row its `when` query gained (or one, without `when`). The body is a JSON template whose `{name}`s are filled from the row's columns, plus `{task}`, `{run}` and `{prompt}`:
+
+```json
+{
+  "_concept": "webhook",
+  "title": "Alerts to my phone",
+  "url": "https://ntfy.sh",
+  "header": {"Authorization": "Bearer $NTFY_TOKEN"},
+  "body": {"topic": "my-alerts", "title": "{title}", "message": "{path}"}
+}
+```
+
+`method` defaults to `POST`, `header` is a JSON object, and `timeout` defaults to `30s`. Slack (`{"text": "…"}`), Discord (`{"content": "…"}`) and Telegram (`sendMessage` with `{"chat_id": …, "text": "…"}`) take the same shape.
+
+Secrets stay out of the vault: `$NAME` in the URL and headers comes from an env file you give the daemon, never from content or rows:
+
+```
+echo 'NTFY_TOKEN=tk_…' >> ~/.dreams.env
+dreams daemon install --env ~/.dreams.env      # its path goes in the service file, not its values
+```
+
+The deploy shows the request with `$NAME`s unexpanded, and the receipt shows each request's URL as written (`POST https://ntfy.sh → 200`). Agents never see the env file. There is deliberately no `dreams post` command: agents run `dreams` outside their sandbox, so only a deployed task can make a request.
+
 ### Receipts, leases, the daemon
 
 Each run writes a receipt note at `runs/<task>/<uuid>.md`: the task, the version that ran (`dreams.run/version`), start and end times, exit code, error, and the agent's last message as content. Receipts sync, so `task runs` shows runs from every device, and `dreams note get <version>` on any device shows exactly what ran.
 
 Before the agent starts, the scheduler takes a lease in `local` for the runner's timeout plus a minute. Two schedulers on one vault therefore do not run a task twice. If dreams crashes mid-run, the next tick finishes the bookkeeping without running the agent again.
+
+A run that fails (an error, a non-zero exit, a timeout, a non-2xx response) doesn't use up its `when` rows: the next due run gets them again. After three failures in a row it gives up: that receipt is tagged `dead-letter` and lists what was not delivered, and the rows count as seen. Find them with `dreams note list --tag dead-letter`.
 
 `dreams daemon` ticks every `--interval` (1m), and sooner when the vault changes. When the vault has remotes, it also syncs after each tick. `daemon install` registers it with launchd (macOS) or systemd (Linux), with your current `PATH`. Logs go to `~/Library/Logs/dreams/` on macOS, and to `journalctl --user -u io.dreams.vault-<id>` on Linux. `dreams tick` runs one pass by hand.
 
@@ -395,7 +422,9 @@ dreams feed pull
 
 `dreams feed <url>` turns any URL into a feed with [html2feed](https://crates.io/crates/html2feed). If the URL is a feed (RSS, Atom, JSON Feed), or a page that links to one, you get that feed. If not, you get one built from the page's links and its sitemap. Without `--subscribe` it prints the items and writes nothing. That lets you narrow them first with html2feed's options: `-i/--include` and `-e/--exclude` URL globs, `-s/--item-selector`, `--link-selector`, `--title-selector`, `--date-selector` and `--summary-selector` CSS, `-n/--limit`, and `--force-scrape`. Agents have the same thing as the `feed` tool.
 
-`--subscribe` writes a feed note (`feeds/<url-slug>.md`, or `--path`) with the URL, those options, and optional `instructions` for the agent that reads its items, and saves the current items. Each pull uses the stored options and writes only new items. A feed remembers its `ETag` and `Last-Modified` (`dreams.feed/etag`, `dreams.feed/last-modified`) and sends them back, so a feed that has not changed answers 304 and is not downloaded again. A feed that keeps failing is tried less often: after two failures in a row it waits a day, then two, doubling to at most 30 days, each with ±20% jitter (`dreams.feed/failures`, `dreams.feed/retry-after`). The pull report lists those feeds under `waiting`. `dreams feed pull <feed>` always tries the feed you name, and one success resets it. Subscribing again replaces the options and clears the validators and the failures. Items built from a page's links have a URL, a title and often a date, but no body: an agent that needs the text fetches the page.
+`--subscribe` writes a feed note (`feeds/<url-slug>.md`, or `--path`) with the URL, those options, and optional `instructions` for the agent that reads its items, and saves the current items. Each pull uses the stored options and writes only new items. A feed remembers its `ETag` and `Last-Modified` (`dreams.http/etag`, `dreams.http/last-modified`) and sends them back, so a feed that has not changed answers 304 and is not downloaded again. A feed that keeps failing is tried less often: after two failures in a row it waits a day, then two, doubling to at most 30 days, each with ±20% jitter (`dreams.feed/failures`, `dreams.feed/retry-after`). The pull report lists those feeds under `waiting`. `dreams feed pull <feed>` always tries the feed you name, and one success resets it. Subscribing again replaces the options and clears the validators and the failures. Items built from a page's links have a URL, a title and often a date, but no body: an agent that needs the text fetches the page.
+
+A feed's, an item's and a bookmark's URL is one relation, `dreams.http/url`. A vault made before it kept them under `dreams.feed/url`, `dreams.feed-item/url` and `dreams.bookmark/url`: run `dreams restore-defaults` once after upgrading, or its feeds are not pulled.
 
 An item's id is derived from the feed and the item's key (html2feed's item id: the feed's own id, else the canonical URL). So two devices that pull the same feed write the same entities, and a sync merges them instead of duplicating them. Deleting an item keeps its feed and key, so a later pull does not bring it back.
 
@@ -569,12 +598,12 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   reindex
   import <dir|file> [--domain D] | export <dir> [--concept C]
 
-  task add <path> --runner R --every 1h --prompt TEXT|- [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR]
+  task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR]
   task list | deploy [<task>] [--yes] | disable <task> | rm <task>
-  task check <task> | run <task> [--now] | runs <task>
+  task check <task> | run <task> [--now [--env FILE]] | runs <task>
   runner add <path> [--timeout 10m] -- <command>... | list
   feed <url> [-i GLOB] [-e GLOB] [-s CSS] [--link-selector CSS] [-n N] [--force-scrape] … [--subscribe [--path P] [--title T] [--instructions TEXT]] | list | pull [<feed>]
-  tick | daemon [--interval 1m] [--poll 2s] | daemon install | uninstall
+  tick [--env FILE] | daemon [--interval 1m] [--poll 2s] [--env FILE] | daemon install [--env FILE] | uninstall
 
   remote add <name> <location> [--public] [--repository DID] [--delegation FILE] | list | rm <name>
   pull | sync

@@ -492,7 +492,7 @@ impl Server {
 
     #[tool(description = "Run a task as it is now, with its runner, on this device, on its schedule. Omit `task` to \
         deploy every task that is not deployed as it is now. The person is asked to confirm and sees the exact prompt, \
-        command, folder and query; nothing runs without their yes. A task that is not deployed never runs here, and an \
+        command (or a webhook's request, with $VARS unexpanded), folder and query; nothing runs without their yes. A task that is not deployed never runs here, and an \
         edit to a task or its runner runs only after the next deploy.")]
     async fn deploy_task(
         &self,
