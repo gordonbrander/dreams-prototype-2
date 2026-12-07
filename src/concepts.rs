@@ -4,7 +4,7 @@
 //! types into the formal notation that `describe`, `put_note` validation
 //! and queries read. A concept's field names are its attributes' names.
 
-use dialog_query::{ConceptDescriptor, Descriptor};
+use dialog_query::{AttributeDescriptor, ConceptDescriptor, Descriptor};
 use serde_json::Value as Json;
 
 pub const NOTE: &str = "dreams.note";
@@ -22,6 +22,7 @@ pub mod bookmark;
 pub mod concept;
 pub mod daily;
 pub mod deploy;
+pub mod entity;
 
 pub use note::Note;
 pub use task::{Task, TaskVersion};
@@ -55,6 +56,11 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
         ("daily", notation::<Daily>()),
         ("concept", notation::<concept::Definition>()),
     ]
+}
+
+/// Built-in attributes that belong to no concept, in formal notation.
+pub fn attributes() -> Vec<Json> {
+    vec![serde_json::to_value(<entity::Concept as Descriptor<AttributeDescriptor>>::descriptor()).expect("an attribute descriptor serializes")]
 }
 
 pub fn builtin(name: &str) -> Option<Json> {
@@ -107,6 +113,7 @@ mod tests {
     #[test]
     fn every_name_constant_is_its_attributes_name() {
         for (constant, the) in [
+            (crate::entity::CONCEPT, entity::Concept::the().to_string()),
             (crate::note::PATH, note::Path::the().to_string()),
             (crate::note::TITLE, note::Title::the().to_string()),
             (crate::note::CONTENT, note::Content::the().to_string()),

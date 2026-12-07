@@ -83,8 +83,14 @@ enum Command {
         #[arg(long, default_value = import::DEFAULT_DOMAIN)]
         domain: String,
     },
-    /// Write every note to a folder, at its path.
-    Export { dir: PathBuf },
+    /// Write every note to a folder, at its path, as a document of the
+    /// concept it was last written through (or note).
+    Export {
+        dir: PathBuf,
+        /// Only this concept's instances, as that concept.
+        #[arg(long)]
+        concept: Option<String>,
+    },
     /// Rebuild the search index.
     Reindex,
     /// Notes updated at or after a time (Unix ms).
@@ -310,8 +316,14 @@ enum NoteCmd {
     /// Create or update the note at PATH from a document in FILE (or stdin):
     /// Markdown with frontmatter, JSON or YAML, by PATH's extension.
     Put { path: String, file: Option<PathBuf> },
-    /// Print a note as Markdown (or JSON with --json).
-    Get { note: String },
+    /// Print a note as a document of the concept it was last written through
+    /// (or note), in its path's format (or JSON with --json).
+    Get {
+        note: String,
+        /// Every fact of the entity, by relation.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Delete a note: retract every fact of its entity.
     Rm {
         note: String,
@@ -561,9 +573,9 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let results = import::import(&v, &docs, &Options { domain, derive_ids: false }).await?;
             report(out, json, results)?;
         }
-        Command::Export { dir: to } => {
+        Command::Export { dir: to, concept } => {
             let v = open(&dir, &cli.session).await?;
-            report(out, json, import::export(&v, &to).await?)?;
+            report(out, json, import::export(&v, &to, concept.as_deref()).await?)?;
         }
         Command::Reindex => {
             let v = open(&dir, &cli.session).await?;
@@ -866,9 +878,18 @@ async fn note_cmd(
             }
             report(out, json, results)?;
         }
-        NoteCmd::Get { note: href } => {
+        NoteCmd::Get { note: href, raw } => {
             let n = entity::get(v, &href).await?;
-            if json { print_json(out, &n.to_json())? } else { write!(out, "{}", n.markdown())? }
+            let doc = match raw {
+                true => None,
+                false => import::document(v, &n.entity, None).await?,
+            };
+            match (doc, json) {
+                (None, true) => print_json(out, &n.to_json())?,
+                (None, false) => write!(out, "{}", n.markdown())?,
+                (Some(doc), true) => print_json(out, &doc)?,
+                (Some(doc), false) => write!(out, "{}", import::format(n.path().unwrap_or_default(), &doc)?)?,
+            }
         }
         NoteCmd::Rm { note: href } => {
             crate::feed::delete(v, &href, true).await?;

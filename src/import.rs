@@ -15,7 +15,6 @@ use dialog_repository::schema::EntityExt as _;
 use serde::Serialize;
 use serde_json::{Map, Value as Json, json};
 
-use crate::concepts;
 use crate::error::{Error, Result};
 use crate::markdown;
 use crate::concept;
@@ -229,23 +228,39 @@ async fn import_typed(
     entities: &BTreeMap<String, Entity>,
 ) -> Result<Entity> {
     let concept = concept::get(vault, name).await?;
-    let link = |v: &Json| match v.as_str().and_then(|s| s.strip_prefix("dreams:///")) {
-        Some(p) => entities.get(p).map_or(json!(p), |e| json!(e.to_string())),
-        None => v.clone(),
+    // An entity field names a note by path (or dreams:///path): one in this import, or one already stored.
+    let link = |v: &Json| match v.as_str() {
+        Some(s) if !s.starts_with("did:") => {
+            let p = s.strip_prefix("dreams:///").unwrap_or(s);
+            entities.get(p).map_or(json!(p), |e| json!(e.to_string()))
+        }
+        _ => v.clone(),
     };
     let mut put = concept::Put { path: Some(path.into()), entity: Some(entity.to_string()), ..Default::default() };
-    for (key, v) in doc {
-        if ["concept", "entity"].contains(&key.as_str()) {
+    for (key, attribute) in concept["with"].as_object().into_iter().flatten() {
+        let the = attribute["the"].as_str().unwrap_or_default();
+        if the == note::PATH || entity::is_managed(the) {
             continue;
         }
-        let attribute = &concept["with"][key];
+        // The document is the whole lens: a field it leaves out is cleared.
+        let Some(v) = doc.get(key) else {
+            put.fields.insert(key.clone(), Json::Null);
+            continue;
+        };
+        let linked = value::kind(attribute["as"].as_str().unwrap_or_default()) == "entity:";
         // An ordered list of strings in a one-value text field, like a runner's argv: JSON text (SPEC §7.3).
         let v = match v {
             Json::Array(_) if attribute["as"] == "text:" && attribute["pick"] != "all:" => json!(v.to_string()),
-            Json::Array(items) => Json::Array(items.iter().map(link).collect()),
-            v => link(v),
+            Json::Array(items) if linked => Json::Array(items.iter().map(link).collect()),
+            v if linked => link(v),
+            v => v.clone(),
         };
         put.fields.insert(key.clone(), v);
+    }
+    for key in doc.keys() {
+        if !["concept", "entity"].contains(&key.as_str()) && !put.fields.contains_key(key) {
+            put.fields.insert(key.clone(), doc[key].clone());
+        }
     }
     concept::put(vault, name, put, true).await
 }
@@ -274,8 +289,8 @@ fn field(
         note::TAG | "dreams.note/tags" => {
             raw.insert(note::TAG.into(), Json::Array(as_list(v)));
         }
-        // Derived again on write.
-        note::LINK | note::DANGLING | note::CREATED | vault::UPDATED | vault::BY => {}
+        // Maintained by dreams: derived again on write.
+        the if entity::is_managed(the) => {}
         _ => match v {
             Json::Null => {}
             Json::String(s) if s.starts_with("dreams:///") => {
@@ -358,66 +373,6 @@ fn child(
     Ok(me)
 }
 
-/// Child entities (entities with facts but no path) back into nested
-/// objects, and lists of them back into their order: what import made of
-/// nested JSON (SPEC §7.4).
-async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
-    Ok(match v {
-        Json::String(s) if s.starts_with("did:") && depth < 8 => {
-            let Ok(e) = value::entity(&s) else { return Ok(Json::String(s)) };
-            let n = entity::load(vault, &e).await?;
-            if n.facts.is_empty() || n.path().is_some() {
-                return Ok(Json::String(s));
-            }
-            let mut obj = Map::new();
-            for (the, values) in &n.facts {
-                let Some((domain, key)) = the.split_once('/') else { continue };
-                if domain == concepts::NOTE {
-                    continue;
-                }
-                let values = Json::Array(values.iter().map(value::to_notation).collect());
-                obj.insert(key.to_string(), Box::pin(inline(vault, values, depth + 1)).await?);
-            }
-            // A list item stays a list, even of one; the list it lands in sorts it.
-            if obj.contains_key(INDEX) { Json::Array(vec![Json::Object(obj)]) } else { Json::Object(obj) }
-        }
-        Json::Array(items) => {
-            let mut out = Vec::new();
-            for v in items {
-                out.push(Box::pin(inline(vault, v, depth + 1)).await?);
-            }
-            // A lone nested object: one child, not a list of them (a list item
-            // comes back wrapped, with its index), so it re-imports as itself.
-            if out.len() == 1 && is_child(&out[0]) {
-                return Ok(out.remove(0));
-            }
-            order(out)
-        }
-        Json::Object(m) => {
-            let mut out = Map::new();
-            for (k, v) in m {
-                let v = Box::pin(inline(vault, v, depth + 1)).await?;
-                out.insert(k, if v.is_array() { order(as_list(&v)) } else { v });
-            }
-            Json::Object(out)
-        }
-        other => other,
-    })
-}
-
-/// Items in `index` order, without their `index`; nested one-item lists flattened.
-fn order(items: Vec<Json>) -> Json {
-    let mut flat: Vec<Json> = items.into_iter().flat_map(|i| if i.is_array() { as_list(&i) } else { vec![i] }).collect();
-    if flat.iter().all(|i| i.get(INDEX).is_some()) {
-        // Raw facts read as lists, so a child's index is `[n]`.
-        flat.sort_by_key(|i| as_list(&i[INDEX]).first().and_then(Json::as_u64));
-        for i in &mut flat {
-            i.as_object_mut().expect("an object").remove(INDEX);
-        }
-    }
-    Json::Array(flat)
-}
-
 /// The attribute that orders the children made from a list of objects.
 const INDEX: &str = "index";
 
@@ -460,8 +415,84 @@ pub fn kebab(key: &str) -> String {
     out
 }
 
-/// Write every note under `dir` at its path, in the format its extension names.
-pub async fn export(vault: &Vault, dir: &Path) -> Result<Vec<FileResult>> {
+/// The entity as a document of one concept's fields, by name. The concept is
+/// `concept` if given (None when the entity isn't one); else the concept it
+/// was last written through, if it still matches; else note. Paths, values
+/// dreams maintains and values only rules derive are left out; links to notes
+/// are their paths.
+pub async fn document(vault: &Vault, e: &Entity, concept: Option<&str>) -> Result<Option<Map<String, Json>>> {
+    let (name, fields) = match concept {
+        Some(name) => match concept::read(vault, name, e).await? {
+            Some(f) => (name.to_string(), f),
+            None => return Ok(None),
+        },
+        None => {
+            let default = vault.values(e, entity::CONCEPT).await?.first().and_then(value::text).map(str::to_string);
+            let mut found = None;
+            if let Some(name) = default
+                && let Ok(Some(f)) = concept::read(vault, &name, e).await
+            {
+                found = Some((name, f));
+            }
+            match found {
+                Some(x) => x,
+                None => match concept::read(vault, "note", e).await? {
+                    Some(f) => ("note".into(), f),
+                    None => return Ok(None),
+                },
+            }
+        }
+    };
+    let with = concept::get(vault, &name).await?["with"].clone();
+    let stored = entity::load(vault, e).await?;
+    let mut doc = Map::new();
+    for (field, v) in fields {
+        if field == "concept" {
+            doc.insert(field, v);
+            continue;
+        }
+        let a = &with[&field];
+        let the = a["the"].as_str().unwrap_or_default();
+        if the.is_empty() || the == note::PATH || entity::is_managed(the) || stored.values(the).is_empty() {
+            continue;
+        }
+        let v = if value::kind(a["as"].as_str().unwrap_or_default()) == "entity:" {
+            match v {
+                Json::Array(items) => {
+                    let mut out = Vec::new();
+                    for i in items {
+                        out.push(path_of(vault, i).await?);
+                    }
+                    Json::Array(out)
+                }
+                v => path_of(vault, v).await?,
+            }
+        } else {
+            v
+        };
+        doc.insert(field, v);
+    }
+    Ok(Some(doc))
+}
+
+/// A link as its note's path, or as it is if the entity has none.
+async fn path_of(vault: &Vault, v: Json) -> Result<Json> {
+    let Some(e) = v.as_str().and_then(|s| value::entity(s).ok()) else { return Ok(v) };
+    Ok(vault.values(&e, note::PATH).await?.first().and_then(value::text).map_or(v, |p| json!(p)))
+}
+
+/// A document as the text of a file at `path`, in the format its extension names.
+pub fn format(path: &str, doc: &Map<String, Json>) -> Result<String> {
+    Ok(match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some("json") => serde_json::to_string_pretty(doc)? + "\n",
+        Some("yaml" | "yml") => serde_yaml_ng::to_string(doc).map_err(|e| Error::invalid(e.to_string()))?,
+        _ => markdown::render(doc),
+    })
+}
+
+/// Write every note under `dir` at its path, as a document of its concept
+/// (see `document`). With `concept`, only that concept's instances.
+pub async fn export(vault: &Vault, dir: &Path, concept: Option<&str>) -> Result<Vec<FileResult>> {
     let mut results = Vec::new();
     for a in vault.claims(dialog_artifacts::ArtifactSelector::new().the(vault::relation(note::PATH)?)).await? {
         let Some(path) = value::text(&a.is).map(str::to_string) else { continue };
@@ -470,22 +501,18 @@ pub async fn export(vault: &Vault, dir: &Path) -> Result<Vec<FileResult>> {
             if path.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
                 return Err(Error::invalid(format!("{path} cannot be a file path")));
             }
-            let n = entity::load(vault, &a.of).await?;
-            let Json::Object(fields) = inline(vault, Json::Object(n.to_json()), 0).await? else { unreachable!("an object") };
-            let text = match Path::new(&path).extension().and_then(|e| e.to_str()) {
-                Some("json") => serde_json::to_string_pretty(&fields)? + "\n",
-                Some("yaml" | "yml") => serde_yaml_ng::to_string(&fields).map_err(|e| Error::invalid(e.to_string()))?,
-                _ => markdown::render(&fields),
-            };
+            let Some(doc) = document(vault, &a.of, concept).await? else { return Ok(false) };
             let file = dir.join(&path);
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(file, text)?;
-            Ok(())
+            std::fs::write(file, format(&path, &doc)?)?;
+            Ok(true)
         };
-        if let Err(e) = written.await {
-            result.error = Some(e.to_string());
+        match written.await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => result.error = Some(e.to_string()),
         }
         results.push(result);
     }

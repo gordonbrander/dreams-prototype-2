@@ -228,6 +228,7 @@ A user or agent names a concept with `define_concept` (MCP) or `dreams concept d
 - **Typing is structural.** Nothing records "this entity is a Task". A concept is a lens: a query for the Task concept finds every entity that has its required attributes, and one entity may be an instance of several concepts.
 - **Writes go through a concept.** `put` names a concept, and its `fields` are the concept's fields by name. dreams refuses a field the concept lacks, and type-checks each value with Dialog's attribute descriptor. Then it runs the concept as a Dialog query, with `this` bound, over the vault plus the pending write (an overlay, retractions included). If no row comes back, the write is refused, naming the required fields that read nothing. Derived attributes count: a `daily` write passes only when the date rule derives a `date` from the path.
 - **The associative layer accretes.** `transact` writes raw facts and checks nothing but protection, as Dialog does.
+- **A default view.** A write through a concept other than `note` records its name on the entity, as `dreams.entity/concept` (`last:`, maintained by dreams). Export and `note get` show the entity through it, or through `note` when there is none or the entity no longer matches. It is a view, not a type: matching stays structural.
 - **No pinning.** Redefining a concept changes its identity, and old entities simply match whichever concepts they still satisfy.
 
 ### 5.4 Rules
@@ -310,13 +311,13 @@ Dialog's `Importer` trait is only `Stream<Item = Result<Artifact, _>>`. The JSON
 
 ### 7.2 Mapping
 
-A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: values are read in Dialog's notation: a string that is an entity URI (`did:…`) is an entity, `{"text:": "did:…"}` is text, and anything else takes the type JSON gives it. No declaration is looked up. `get` and `export` write values the same way, so every fact reads back as it was stored.
+A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. The document is the whole lens: a field it leaves out is cleared, except the path and fields dreams maintains; facts outside the concept are left alone. An entity field given as a path (or `dreams:///<path>`) names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: values are read in Dialog's notation: a string that is an entity URI (`did:…`) is an entity, `{"text:": "did:…"}` is text, and anything else takes the type JSON gives it. No declaration is looked up. `get` without a concept (`note get --raw`) writes values the same way, so every fact reads back as it was stored.
 
 | JSON | Facts |
 |---|---|
 | Object (the top-level document) | One entity: a random `did:key`, or the existing note at that path. |
-| `entity` | The entity to write, when no note has the path yet. `export` writes it, so a re-import keeps ids. |
-| A key that names a domain (`dreams.task`, `me.recipes`), holding an object | Each of its keys `k` is `<that domain>/k`. This is the shape `export` and `get` write. |
+| `entity` | The entity to write, when no note has the path yet. `note get --raw` writes it, so putting the raw form at a new path renames the note. |
+| A key that names a domain (`dreams.task`, `me.recipes`), holding an object | Each of its keys `k` is `<that domain>/k`. This is the shape `get` writes for the raw view. |
 | `title`, `content`, `tags` | `dreams.note/title`, `dreams.note/content`, one `dreams.note/tag` per tag. |
 | Other key `k` | `<domain>/<kebab(k)>`. Keys that break Dialog's name rules, or push the selector past 64 bytes, are reported and skipped. They are never silently renamed. |
 | String | `text:`. A string starting `dreams:///` becomes an `entity:` link to the note at that path, resolved in a second pass. Unresolvable ones stay text and are reported. |
@@ -325,7 +326,7 @@ A document with a top-level `concept` key is written through that concept (§5.3
 | Array of scalars | One fact per element, and the attribute is declared `all:`. Order and duplicates are lost, which is right for tags and sets. |
 | Array that must keep its order | Only in a concept document: a one-value `text:` field stores the array as JSON (§7.3). In an untyped document, an array is a set. |
 | Nested object | A child entity linked by `entity:`. Its keys go under the domain `<domain>.<kebab(k)>`. Its id is content-derived from `(parent entity, key)` (`EntityExt::of`), so re-imports and edits update the same child. |
-| Array of objects | Child entities with ids derived from `(parent, key, index)`, linked from the parent with `all:`. Each child carries `<domain>.<kebab(k)>/index` (`natural:`) so that export restores the order. Children nest to any depth, until a relation name passes 64 bytes; that key is reported. Arrays that mix objects, arrays and values are reported and skipped. |
+| Array of objects | Child entities with ids derived from `(parent, key, index)`, linked from the parent with `all:`. Each child carries `<domain>.<kebab(k)>/index` (`natural:`) that keeps the order. Children nest to any depth, until a relation name passes 64 bytes; that key is reported. Arrays that mix objects, arrays and values are reported and skipped. |
 
 ### 7.3 Ordered arrays
 
@@ -333,11 +334,15 @@ The only ordered field among the built-ins is `dreams.runner/command`, an argv. 
 
 Dialog has a native answer to ordering: position names, a fractional index in the attribute name such as `dreams.runner.command/N5`. dreams does not use it yet. Position names fail `dialog_query::Relation` validation, so they can't be written through the same path as other facts. Revisit this when an imported list needs per-element queries.
 
-### 7.4 Round-trip
+### 7.4 Export
 
-`dreams export <dir>` writes each note back to `<path>`, using the format its extension implies. Unmapped domains come back as nested keys, and child entities come back as the nested objects and ordered lists they were imported from, so a re-import derives the same ids. Each relation is written as the list of its values, as `get` shows it. A test exports a seeded vault in Markdown, JSON and YAML and imports it into a fresh one: every fact comes back with its type. Numbers come back as Dialog stores them, by value: it keeps a signed `0` as a natural `0`.
+`dreams export <dir> [--concept C]` writes each note to `<path>` as a concept document (§7.2), in the format its extension names. Export is for other programs and for people editing files; Dialog sync is how a vault is copied whole.
 
-The original JSON bytes are not kept, so import followed by export is faithful to the facts, not to the bytes. That is deliberate: keeping a `record:` copy would be a second source of truth, and `record:` is not yet supported end to end in Dialog.
+- **The concept** is `C` if given (and only its instances are written); otherwise the note's default view (§5.3), or `note`.
+- **The fields** are the concept's, by name: a one-value field as a value, an `all:` field as a list, `content` as the Markdown body. A link to a note is its path.
+- **Left out:** the path (it is the file's place), values dreams maintains (`link`, `dangling`, `created`, `updated`, `by`, `dreams.entity/concept`, which `concept:` carries), values only rules derive (a daily note's `date`), and facts outside the concept. A conflicted field shows the value its pick elects.
+
+Importing an export writes each document back through its concept, so a second export gives the same bytes. A test checks this for a seeded vault with a bookmark, a daily note, a plain note and a user-defined concept. `dreams note get` prints the same document; `--raw` prints every fact.
 
 ---
 

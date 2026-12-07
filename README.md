@@ -6,7 +6,7 @@ You write Markdown. Your agents write Markdown too, or plain facts. Both are sto
 
 It is one Rust binary. There is no server, and your data stays on your disk and in the remotes you choose.
 
-> **Status: experimental.** Dreams is built on [DialogDB](https://github.com/dialog-db/dialog-db) 0.4.0-rc.2, which changes most days and promises no migrations. The database format can change between builds of dreams. Keep an export (`dreams export`) of anything you care about.
+> **Status: experimental.** Dreams is built on [DialogDB](https://github.com/dialog-db/dialog-db) 0.4.0-rc.2, which changes most days and promises no migrations. The database format can change between builds of dreams. Keep a sync remote of anything you care about.
 
 ## Build
 
@@ -36,30 +36,20 @@ dreams note get notes/sleep.md
 
 The vault is the folder `~/.dreams`. Pass `--vault DIR` or set `DREAMS_VAULT` to use another one. `init` creates the vault and seeds the built-in runners, skills, prompts, and tasks. Any other command also creates the vault on first use.
 
-`note get` prints the note with every fact about it:
+`note get` prints the note as a document of its concept, here `note`, in its path's format:
 
 ```
 ---
-dreams.note:
-  by:
-  - did:key:z6MksY6f…
-  created:
-  - 1792316677225
-  dangling:
-  - notes/caffeine.md
-  path:
-  - notes/sleep.md
-  tag:
-  - habits
-  - health
-  title:
-  - Sleep
-  updated:
-  - 1792316677226
-entity: did:key:z6Mk6zmj…
+concept: note
+tag:
+- habits
+- health
+title: Sleep
 ---
 Naps after 3pm hurt my sleep. See [[notes/caffeine.md]].
 ```
+
+`note get --raw` prints every fact about it instead, by relation, with the ones dreams maintains: `link`, `dangling`, `created`, `updated`, `by`.
 
 `notes/caffeine.md` does not exist yet, so the link is recorded as `dangling`. Create that note, and the link resolves by itself:
 
@@ -70,7 +60,7 @@ title: Caffeine
 ---
 Coffee after noon is a bad idea.
 EOF
-dreams note get notes/sleep.md      # dangling is gone; link: [did:key:…]
+dreams note get --raw notes/sleep.md   # dangling is gone; link: [did:key:…]
 ```
 
 Then give your agents the vault:
@@ -127,7 +117,7 @@ In Markdown, the text after the frontmatter is `content`. In the frontmatter:
   This writes `me.health/half-life-hours = 5`.
 - Any other key goes in the domain `dreams.json`.
 
-`note put` on a path that exists updates that note. Send only what you want to change: relations you leave out keep their values. The output of `note get` is valid input, so this is a full edit cycle:
+`note put` on a path that exists updates that note. A document with a `concept` key is that concept's fields, all of them: a field it leaves out is cleared, and relations outside the concept keep their values. A document without one writes only the keys it has. The output of `note get` is valid input, so this is a full edit cycle:
 
 ```
 dreams note get notes/sleep.md > sleep.md
@@ -135,10 +125,10 @@ $EDITOR sleep.md
 dreams note put notes/sleep.md sleep.md
 ```
 
-To rename a note, put its file at the new path. The `entity` line in the frontmatter says which note it is:
+To rename a note, put its raw form at the new path. The `entity` line in the frontmatter says which note it is:
 
 ```
-dreams note get notes/caffeine.md > c.md
+dreams note get --raw notes/caffeine.md > c.md
 dreams note put notes/coffee.md c.md
 ```
 
@@ -500,20 +490,22 @@ The followed vault is a read-only replica, which the daemon keeps fresh, with it
 ```
 dreams import ~/old-notes                   # every .md, .json, .yaml, .yml under the folder
 dreams import api-dump.json --domain me.github
-dreams export ~/backup                      # every note, written back to its path
+dreams export ~/notes                       # every note, at its path, as its concept's fields
+dreams export ~/links --concept bookmark    # only bookmarks
 ```
 
 A file's path relative to the folder is its note's path. Importing again updates the same notes. In JSON and YAML:
 
 - `title`, `content`, and `tags` are the note's fields.
-- A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `export` and `note get` write.
+- `concept: <name>` makes the document that concept's fields by name, checked like a write through it. An entity field takes a path: `runner: runners/claude.json`.
+- A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `note get --raw` writes.
 - A string `dreams:///<path>` is a link to the note at that path.
 - Other keys go in the `--domain` (default `dreams.json`), as `<domain>/<key in kebab-case>`. A key that is not a valid relation name is reported and skipped, not renamed.
 - An array of values is a set: one fact per value. **Order and duplicates are lost.**
 - A nested object, or a list of objects, becomes a child entity linked from the parent, with an id derived from the parent and the key, so a re-import updates it. Lists of objects keep their order.
 - `null` writes nothing.
 
-Export writes the facts back as nested JSON, YAML, or Markdown. It is faithful to the facts, not to the original bytes.
+Export is for other programs and for editing: each note is written as a document of one concept, in the format its path names. The concept is the one the note was last written through (a write through `note` leaves it), or `note` if there is none or the note no longer matches it. Values that dreams maintains or that only rules derive, such as a daily note's `date`, are left out, and so are facts outside the concept. Import the folder again and every document is written back through its concept, so exporting again gives the same files. To copy everything, sync the vault (Dialog replicates every fact).
 
 ## Where things live
 
@@ -561,7 +553,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   serve | mcp-json                            MCP over stdio; print the host's server entry
 
   note put <path> [FILE]                      create or update (Markdown, JSON, or YAML by extension)
-  note get <path | dreams://… | did:key:…>
+  note get <path | dreams://… | did:key:…> [--raw]
   note list [--tag T] [--prefix P] [--limit N]
   note search <q> [--tag T] [--prefix P] [--peer NAME] [--limit N]
   note history <note> [--attribute A]
@@ -574,7 +566,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   changes [--since MS] [--limit N]
   doctor                                      husks, path collisions, set-aside rules
   reindex
-  import <dir|file> [--domain D] | export <dir>
+  import <dir|file> [--domain D] | export <dir> [--concept C]
 
   task add <path> --runner R --every 1h --prompt TEXT|- [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR]
   task list | deploy [<task>] [--yes] | disable <task> | rm <task>

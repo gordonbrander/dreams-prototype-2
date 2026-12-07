@@ -1,13 +1,13 @@
-//! Export a vault and import it into a fresh one: every stored fact comes
-//! back, with its type, in Markdown, JSON and YAML alike. Dialog stores
-//! numbers by value (a signed 0 is a natural 0), so a number's JSON form
-//! reads back as Dialog stored it; text that reads as an entity URI is
-//! tagged `{"text:": ...}`, as in Dialog's notation.
+//! Export writes each note as a document of the concept it was last written
+//! through (or note); importing those files into a fresh vault and exporting
+//! again gives the same files.
 
 use dialog_artifacts::Value;
-use dreams::entity::{self, Put, Set};
-use dreams::import::{Options, export, import, read_dir};
+use dreams::concept::{self, Put};
+use dreams::entity::{self, Set};
+use dreams::import::{Options, document, export, import, read_dir};
 use dreams::vault::Vault;
+use serde_json::json;
 
 struct Sandbox(std::path::PathBuf);
 
@@ -21,49 +21,69 @@ fn sandbox() -> Sandbox {
     Sandbox(std::env::temp_dir().join(format!("dreams-roundtrip-{}", uuid::Uuid::now_v7())))
 }
 
-/// Every fact but the stamps a write makes, by path.
-async fn facts(v: &Vault, paths: &[&str]) -> Vec<(String, String, Vec<Value>)> {
-    let mut out = Vec::new();
-    for p in paths {
-        let f = entity::get(v, p).await.unwrap();
-        for (the, values) in f.facts {
-            if !["dreams.note/updated", "dreams.note/by", "dreams.note/created"].contains(&the.as_str()) {
-                out.push((p.to_string(), the, values));
-            }
-        }
-    }
-    out
+fn files(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut f = read_dir(dir).unwrap();
+    f.sort();
+    f
 }
 
 #[tokio::test]
-async fn every_format_round_trips_facts_and_types() {
+async fn export_writes_concept_documents_that_import_back() {
     let (a, b) = (sandbox(), sandbox());
     let v = Vault::open(&a.0).await.unwrap();
     dreams::seed::seed(&v).await.unwrap();
-    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
-    let mut paths = vec!["runners/claude.json", "tasks/brief.json", "skills/dialog.md"];
-    for path in ["notes/a.md", "notes/b.json", "notes/c.yaml"] {
-        let put = Put::at(path)
-            .with("dreams.note/title", Set::text("A title"))
-            .with("dreams.note/tag", Set::all(vec![Value::String("x".into()), Value::String("y".into())]))
-            .with("dreams.note/content", Set::text("Body with [[notes/a.md]]"))
-            .with("me.test/peer", Set::text(did))
-            .with("me.test/exit", Set::one(Value::SignedInt(0i64.into())))
-            .with("me.test/neg", Set::one(Value::SignedInt((-3i64).into())))
-            .with("me.test/count", Set::one(Value::UnsignedInt(7u64.into())))
-            .with("me.test/ratio", Set::one(Value::Float(1.0)))
-            .with("me.test/flag", Set::one(Value::Boolean(false)))
-            .with("me.test/one", Set::all(vec![Value::String("only".into())]));
-        entity::put(&v, put, true).await.unwrap();
-        paths.push(path);
-    }
+    let bookmark = Put::at("bookmarks/ex.md")
+        .field("url", json!("https://example.com"))
+        .field("title", json!("Ex"))
+        .field("tag", json!(["a", "b"]))
+        .field("content", json!("Summary"));
+    let bm = concept::put(&v, "bookmark", bookmark, false).await.unwrap();
+    concept::put(&v, "daily", Put::at("2026-12-07.md").field("intention", json!("rest")), false).await.unwrap();
+    let raw = entity::Put::at("notes/a.md").with("dreams.note/title", Set::text("A")).with("me.test/mood", Set::text("calm"));
+    entity::put(&v, raw, true).await.unwrap();
+    let book = json!({"description": "A book", "with": {"author": {"the": "me.books/author", "as": "text:", "description": "Who"}}});
+    concept::define(&v, "book", &book).await.unwrap();
+    concept::put(&v, "book", Put::at("books/dispossessed.yaml").field("author", json!("Le Guin")), false).await.unwrap();
+
     let out = a.0.join("out");
-    export(&v, &out).await.unwrap();
+    export(&v, &out, None).await.unwrap();
+    let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
+    assert!(read("bookmarks/ex.md").contains("concept: bookmark\n"));
+    assert!(read("tasks/brief.json").contains("\"concept\": \"task\""));
+    assert!(read("tasks/brief.json").contains("\"runner\": \"runners/claude.json\""), "a link is its note's path");
+    let daily = read("2026-12-07.md");
+    assert!(daily.contains("concept: daily\n") && daily.contains("intention: rest") && !daily.contains("date:"), "{daily}");
+    let note = read("notes/a.md");
+    assert!(note.contains("concept: note\n") && note.contains("title: A") && !note.contains("mood"), "{note}");
+    assert_eq!(read("books/dispossessed.yaml"), "author: Le Guin\nconcept: book\n");
+
+    // Into a fresh vault and out again: the same files, the same default concepts.
     let v2 = Vault::open(&b.0).await.unwrap();
-    let report = import(&v2, &read_dir(&out).unwrap(), &Options { derive_ids: true, ..Default::default() }).await.unwrap();
-    assert!(report.iter().all(|r| r.error.is_none() && r.skipped.is_empty()), "{report:?}");
-    let (before, after) = (facts(&v, &paths).await, facts(&v2, &paths).await);
-    let typed = |f: &[(String, String, Vec<Value>)]| -> Vec<String> { f.iter().map(|(p, t, vs)| format!("{p} {t} {vs:?}")).collect() };
-    let differ: Vec<_> = typed(&before).into_iter().zip(typed(&after)).filter(|(x, y)| x != y).collect();
-    assert!(differ.is_empty() && before.len() == after.len(), "{differ:#?}");
+    dreams::seed::seed(&v2).await.unwrap();
+    let report = import(&v2, &read_dir(&out).unwrap(), &Options::default()).await;
+    assert!(report.is_err() || report.as_ref().unwrap().iter().any(|r| r.error.is_some()), "book is not defined in the new vault yet");
+    concept::define(&v2, "book", &book).await.unwrap();
+    let report = import(&v2, &read_dir(&out).unwrap(), &Options::default()).await.unwrap();
+    assert!(report.iter().all(|r| r.error.is_none()), "{report:?}");
+    let out2 = b.0.join("out");
+    export(&v2, &out2, None).await.unwrap();
+    assert_eq!(files(&out), files(&out2));
+    let e2 = entity::find(&v2, "bookmarks/ex.md").await.unwrap().unwrap();
+    assert_eq!(v2.values(&e2, entity::CONCEPT).await.unwrap(), [Value::String("bookmark".into())]);
+
+    // The document is the whole lens: a field left out is cleared, facts outside the lens stay.
+    entity::put(&v, entity::Put { entity: Some(bm.clone()), ..Default::default() }.with("me.test/rating", Set::text("5")), true).await.unwrap();
+    let edited = read("bookmarks/ex.md").replace("tag:\n- a\n- b\n", "");
+    import(&v, &[("bookmarks/ex.md".into(), edited)], &Options::default()).await.unwrap();
+    let f = entity::load(&v, &bm).await.unwrap();
+    assert!(f.values("dreams.note/tag").is_empty() && f.text("me.test/rating") == Some("5"), "{:?}", f.facts);
+
+    // --concept: only that concept's instances.
+    let only = a.0.join("only");
+    export(&v, &only, Some("bookmark")).await.unwrap();
+    assert_eq!(files(&only).into_iter().map(|(p, _)| p).collect::<Vec<_>>(), ["bookmarks/ex.md"]);
+
+    // No longer a bookmark: shown as a note.
+    entity::put(&v, entity::Put { entity: Some(bm.clone()), ..Default::default() }.with("dreams.bookmark/url", Set { values: vec![], pick: dialog_artifacts::Pick::Last }), true).await.unwrap();
+    assert_eq!(document(&v, &bm, None).await.unwrap().unwrap()["concept"], "note");
 }

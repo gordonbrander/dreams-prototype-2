@@ -17,7 +17,15 @@ use crate::vault::{self, Vault, assert};
 
 /// Relations dreams maintains itself; writes name them only through the
 /// relations that drive them.
-const MANAGED: [&str; 6] = [LINK, DANGLING, XLINK, CREATED, vault::UPDATED, vault::BY];
+/// The concept an entity was last written through (`concepts::entity::Concept`).
+pub const CONCEPT: &str = "dreams.entity/concept";
+
+/// Attributes dreams maintains: written by dreams, never by a client.
+const MANAGED: [&str; 7] = [LINK, DANGLING, XLINK, CREATED, vault::UPDATED, vault::BY, CONCEPT];
+
+pub fn is_managed(the: &str) -> bool {
+    MANAGED.contains(&the)
+}
 
 /// An entity and every fact stored about it: claims as they are, not
 /// elected by any attribute's pick, so concurrent values (conflicts) show.

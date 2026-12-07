@@ -17,7 +17,7 @@ A note is an entity with a path. The `note` concept has these fields:
 - `updated` and `by`: when the note last changed, and who changed it. The vault writes them.
 
 Follow these rules when you write:
-- Call `put` with `concept` and `path`. Use the concept that fits the thing, and `note` for a plain note. It creates the entity, or updates it.
+- Call `put` with `concept` and `path`. Use the concept that fits the thing, and `note` for a plain note. It creates the entity, or updates it. The concept you write through, unless it is `note`, is how export and `note get` show the entity.
 - Send the concept's fields by name in `fields`, for example `{"title": "Sleep", "tag": ["health"]}`. Send only the fields you change: fields you leave out do not change. A list replaces all values of a field that has many. `null` removes them.
 - The vault checks the write: each field's type, and that the entity is then an instance of the concept. A refused write writes nothing, and the error names the fields to fix.
 - To be sure you do not overwrite a change you have not seen, send `expect_updated` with the `updated` you read. If the entity changed, `put` fails. Read it again, and write again.

@@ -130,3 +130,23 @@ async fn the_dialog_skills_recipe_concept_defines_and_takes_its_example() {
     concept::put(&v, "recipe", example, false).await.unwrap();
     assert!(concept::read(&v, "note", &entity::resolve(&v, "recipes/pad-thai.md").await.unwrap()).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn an_entity_keeps_the_concept_it_was_last_written_through() {
+    let (_s, v) = seeded().await;
+    let concept_of = async |e| v.values(&e, entity::CONCEPT).await.unwrap();
+    let saved = Put::at("bookmarks/a.md").field("url", json!("https://example.com"));
+    let e = concept::put(&v, "bookmark", saved, false).await.unwrap();
+    assert_eq!(concept_of(e.clone()).await, [dialog_artifacts::Value::String("bookmark".into())]);
+
+    // note is the generic lens: writing through it leaves the default.
+    let tagged = Put { entity: Some(e.to_string()), ..Default::default() }.field("tag", json!(["x"]));
+    concept::put(&v, "note", tagged, false).await.unwrap();
+    assert_eq!(concept_of(e.clone()).await, [dialog_artifacts::Value::String("bookmark".into())]);
+
+    let plain = concept::put(&v, "note", Put::at("notes/p.md").field("title", json!("P")), false).await.unwrap();
+    assert!(concept_of(plain).await.is_empty());
+
+    // Only dreams writes it.
+    assert!(entity::writable(entity::CONCEPT, false).is_err());
+}

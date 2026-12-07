@@ -292,7 +292,7 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     let mut relations: Vec<&str> = task.facts.keys().map(String::as_str).collect();
     relations.sort();
     assert_eq!(relations, [
-        "dreams.note/by", "dreams.note/created", "dreams.note/path", "dreams.note/title", "dreams.note/updated",
+        "dreams.entity/concept", "dreams.note/by", "dreams.note/created", "dreams.note/path", "dreams.note/title", "dreams.note/updated",
         "dreams.task/every", "dreams.task/prompt", "dreams.task/runner",
     ]);
     assert_eq!(task.first("dreams.task/runner"), Some(&dialog_artifacts::Value::Entity(runner.entity.clone())));
@@ -306,15 +306,16 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     assert_eq!(inbox.text("dreams.json/started-at"), Some("x"), "camelCase keys become kebab-case");
     assert!(report[2].skipped.iter().any(|s| s.contains("bad-key!")), "{:?}", report[2].skipped);
 
-    // Export and re-import into a fresh vault: same facts, same entities.
+    // Export and re-import into a fresh vault: same facts, the runner linked by its path.
     let out = s.0.join("export");
-    export(&v, &out).await.unwrap();
+    export(&v, &out, None).await.unwrap();
     let s2 = Sandbox::new();
     let v2 = Vault::open(&s2.0).await.unwrap();
     import(&v2, &read_dir(&out).unwrap(), &Options::default()).await.unwrap();
     let again = entity::get(&v2, "tasks/brief.json").await.unwrap();
-    assert_eq!(again.entity, task.entity);
-    for the in ["dreams.note/title", "dreams.task/every", "dreams.task/prompt", "dreams.task/runner"] {
+    let runner2 = entity::get(&v2, "runners/claude.json").await.unwrap();
+    assert_eq!(again.first("dreams.task/runner"), Some(&dialog_artifacts::Value::Entity(runner2.entity)));
+    for the in ["dreams.entity/concept", "dreams.note/title", "dreams.task/every", "dreams.task/prompt"] {
         assert_eq!(again.facts.get(the), task.facts.get(the), "{the}");
     }
 }
@@ -358,8 +359,8 @@ async fn seeding_is_idempotent_protected_and_convergent() {
 }
 
 #[tokio::test]
-async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back() {
-    use dreams::import::{Options, export, import, read_dir};
+async fn nested_objects_and_lists_of_objects_import_as_children() {
+    use dreams::import::{Options, import};
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
     let doc = json!({
@@ -382,24 +383,6 @@ async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back(
     let mut steps: Vec<(u64, String)> = rows.iter().map(|r| (r["i"].as_u64().unwrap(), r["text"].as_str().unwrap().into())).collect();
     steps.sort();
     assert_eq!(steps, [(0, "soak noodles".into()), (1, "fry".into())]);
-
-    // Export inlines the children; importing that into a new vault gives the same facts and ids.
-    let out = s.0.join("out");
-    export(&v, &out).await.unwrap();
-    let exported: Json = serde_json::from_str(&std::fs::read_to_string(out.join("recipes/pad-thai.json")).unwrap()).unwrap();
-    assert_eq!(exported["me.recipe"]["steps"], json!([{"text": ["soak noodles"], "minutes": [30]}, {"text": ["fry"]}]));
-    assert_eq!(exported["me.recipe"]["single"], json!([{"text": ["only one"]}]), "a list of one stays a list");
-    assert_eq!(exported["me.recipe"]["source"]["author"], json!({"name": ["David"]}), "a lone nested object stays an object");
-
-    let s2 = Sandbox::new();
-    let v2 = Vault::open(&s2.0).await.unwrap();
-    let files: Vec<_> = read_dir(&out).unwrap().into_iter().filter(|(p, _)| p.starts_with("recipes/")).collect();
-    let report = import(&v2, &files, &Options::default()).await.unwrap();
-    assert!(report[0].skipped.is_empty(), "{report:?}");
-    let out2 = s2.0.join("out");
-    export(&v2, &out2).await.unwrap();
-    let again: Json = serde_json::from_str(&std::fs::read_to_string(out2.join("recipes/pad-thai.json")).unwrap()).unwrap();
-    assert_eq!(again["me.recipe"], exported["me.recipe"]);
 }
 
 #[tokio::test]

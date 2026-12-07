@@ -84,6 +84,7 @@ pub async fn names(vault: &Vault) -> Result<BTreeMap<String, String>> {
 /// each is listed once.
 pub async fn attributes(vault: &Vault) -> Result<Vec<Json>> {
     let mut concepts: Vec<Json> = concepts::builtins().into_iter().map(|(_, c)| c).collect();
+    concepts.push(json!({"with": concepts::attributes().into_iter().enumerate().map(|(i, a)| (i.to_string(), a)).collect::<Map<String, Json>>()}));
     for a in vault.claims(dialog_artifacts::ArtifactSelector::new().the(vault::relation(SOURCE)?)).await? {
         if let Some(c) = value::text(&a.is).and_then(|t| serde_json::from_str::<Json>(t).ok()) {
             concepts.push(c);
@@ -252,7 +253,12 @@ pub async fn put(vault: &Vault, name: &str, put: Put, trusted: bool) -> Result<E
         set,
         expect_updated: put.expect_updated,
     };
-    let (this, changes) = entity::changes(vault, &write, trusted).await?;
+    let (this, mut changes) = entity::changes(vault, &write, trusted).await?;
+    // The entity's default view: the concept it was last written through, unless that is note.
+    let name = canonical(name);
+    if name != "note" && vault.values(&this, entity::CONCEPT).await? != [Value::String(name.into())] {
+        changes.push(vault::assert(&this, entity::CONCEPT, Value::String(name.into()), Pick::Last)?);
+    }
     if !vault.matches(&parsed, &this, &changes).await? {
         return Err(Error::Validation { concept: name.into(), errors: missing(vault, &concept, &this, &changes).await? });
     }

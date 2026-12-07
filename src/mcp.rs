@@ -386,7 +386,8 @@ impl Server {
         describe), `fields` are its fields by name, as get_concept lists them. Only the concept's fields can be \
         written, each as its attribute's type; the write is refused unless the entity is then an instance (every \
         required field reads a value). Send only what changes: fields left out stay. Finds the entity by `path` \
-        (or `entity`), or creates it. `expect_updated` refuses the write if it changed since you read it. Returns \
+        (or `entity`), or creates it. A concept other than note becomes the entity's default view, as export \
+        shows it. `expect_updated` refuses the write if it changed since you read it. Returns \
         every stored fact, as get does.")]
     async fn put(&self, Parameters(p): Parameters<PutParams>) -> Result<CallToolResult, McpError> {
         let put = concept::Put { path: p.path, entity: p.entity, fields: p.fields, expect_updated: p.expect_updated };
