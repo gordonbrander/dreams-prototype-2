@@ -27,6 +27,8 @@ pub struct Skill {
     pub description: Description,
     pub content: Option<note::Content>,
     pub updated: Option<note::Updated>,
+    pub title: Option<note::Title>,
+    pub tag: Option<note::Tag>,
 }
 
 impl Skill {

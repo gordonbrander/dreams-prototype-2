@@ -1,7 +1,7 @@
 ---
-dreams.skill:
-  name: dreams
-  description: "How the Dreams vault works, and how to set up scheduled tasks, runners, skills, prompts, and feeds in it. Use before you set up, automate, schedule, or configure anything in Dreams, or when the user asks how Dreams works."
+concept: skill
+name: dreams
+description: "How the Dreams vault works, and how to set up scheduled tasks, runners, skills, prompts, and feeds in it. Use before you set up, automate, schedule, or configure anything in Dreams, or when the user asks how Dreams works."
 ---
 # Dreams
 

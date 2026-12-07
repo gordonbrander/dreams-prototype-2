@@ -1,11 +1,9 @@
 ---
-dreams.note:
-  path: skills/dialog.md
-  title: Dialog
-  tags: [skill]
-dreams.skill:
-  name: dialog
-  description: "Ask questions across the vault and model new kinds of things with Dialog datalog: find notes by any field, follow links, count, find conflicts, invent attributes, define concepts and rules. Use when search and get_note are not enough, when a question spans many notes, or when the user wants to track a new kind of thing."
+concept: skill
+title: Dialog
+tag: [skill]
+name: dialog
+description: "Ask questions across the vault and model new kinds of things with Dialog datalog: find notes by any field, follow links, count, find conflicts, invent attributes, define concepts and rules. Use when search and get_note are not enough, when a question spans many notes, or when the user wants to track a new kind of thing."
 ---
 # Dialog
 

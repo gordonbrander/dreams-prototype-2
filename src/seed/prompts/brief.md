@@ -1,6 +1,6 @@
 ---
-dreams.prompt:
-  name: brief
-  description: "Make today's brief and show it."
+concept: prompt
+name: brief
+description: "Make today's brief and show it."
 ---
 Use the brief skill. Make today's brief and show it to the user. Do not write it to the vault.

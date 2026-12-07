@@ -1,12 +1,11 @@
 {
+  "concept": "runner",
   "title": "Pi, print mode",
-  "dreams.runner": {
-    "command": [
-      "pi",
-      "-p",
-      "--no-extensions",
-      "-"
-    ],
-    "timeout": "10m"
-  }
+  "command": [
+    "pi",
+    "-p",
+    "--no-extensions",
+    "-"
+  ],
+  "timeout": "10m"
 }

@@ -85,3 +85,26 @@ async fn schema_notes_become_named_concepts() {
     assert!(entity::find(&v, "schemas/book.yaml").await.unwrap().is_none());
     assert_eq!(concept::get(&v, "schemas/book.yaml").await.unwrap()["description"], "A book", "old names still resolve");
 }
+
+#[tokio::test]
+async fn a_document_that_names_its_concept_is_written_through_it() {
+    use dreams::import::{Options, import};
+    let (_s, v) = seeded().await;
+    let docs = vec![
+        ("tasks/mine.json".to_string(), r#"{"concept": "task", "runner": "dreams:///runners/mine.json", "every": "1h", "prompt": "go"}"#.to_string()),
+        ("runners/mine.json".to_string(), r#"{"concept": "runner", "command": ["cat"]}"#.to_string()),
+        ("tasks/bad.json".to_string(), r#"{"concept": "task", "every": "1h"}"#.to_string()),
+        ("notes/loose.json".to_string(), r#"{"rating": 4, "colors": ["red"]}"#.to_string()),
+    ];
+    let results = import(&v, &docs, &Options::default()).await.unwrap();
+    assert!(results[0].error.is_none() && results[1].error.is_none(), "{results:?}");
+    assert!(results[2].error.as_deref().is_some_and(|e| e.contains("runner")), "a typed document is checked: {results:?}");
+    let task = concept::read(&v, "task", &entity::resolve(&v, "tasks/mine.json").await.unwrap()).await.unwrap().unwrap();
+    assert_eq!(task["runner"], entity::resolve(&v, "runners/mine.json").await.unwrap().to_string(), "links within the import");
+    let runner = entity::get(&v, "runners/mine.json").await.unwrap();
+    assert_eq!(runner.text("dreams.runner/command"), Some(r#"["cat"]"#), "argv as JSON text");
+
+    let loose = entity::get(&v, "notes/loose.json").await.unwrap();
+    assert!(matches!(loose.first("dreams.json/rating"), Some(dialog_artifacts::Value::SignedInt(_) | dialog_artifacts::Value::UnsignedInt(_))), "typed by JSON: {:?}", loose.to_json());
+    assert_eq!(loose.texts("dreams.json/colors"), ["red"]);
+}
