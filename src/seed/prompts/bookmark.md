@@ -1,5 +1,5 @@
 ---
-concept: prompt
+_concept: prompt
 name: bookmark
 description: "Save a URL as a bookmark."
 ---

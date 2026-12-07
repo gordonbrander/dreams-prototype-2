@@ -1,5 +1,5 @@
 ---
-concept: prompt
+_concept: prompt
 name: intention
 description: "Set today's intention in the daily note."
 ---

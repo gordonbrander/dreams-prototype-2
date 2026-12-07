@@ -1,5 +1,5 @@
 ---
-concept: skill
+_concept: skill
 name: dreams
 description: "How the Dreams vault works, and how to set up scheduled tasks, runners, skills, prompts, and feeds in it. Use before you set up, automate, schedule, or configure anything in Dreams, or when the user asks how Dreams works."
 ---
@@ -55,7 +55,7 @@ A task wakes an agent on a schedule, with a prompt. A task note is a template. I
    - `runner`: the path of the runner, for example `runners/claude.json`.
    - `every`: the interval, a number and one of `s`, `m`, `h`, `d`, `w`. For example `15m` or `1d`.
    - `prompt`: the text the agent gets. See step 4.
-   - `when` (optional): a query, as JSON text (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
+   - `when` (optional): a query, as a JSON object (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
    - `cwd` (optional): the folder the agent runs in. A relative path is relative to the vault's folder. The default is `workspace`. Do not set it to the home folder unless the user asks.
    - `title`: a short name for the user.
 4. Write the prompt so that it is complete without this conversation. The agent that runs it does not know what you and the user said. Tell it the goal, the notes to read, the notes to write, and when to stop. Name the skills it must use, for example "Use the daily-note skill."
@@ -77,7 +77,7 @@ After the task is set up:
 ## Write a runner
 
 A runner is the command that starts an agent. Write one only when the user wants an agent or a program that no runner starts. Use `put` with `concept` set to `runner`, and these fields:
-- `command`: the program and its arguments, as a JSON array in a string, for example `"[\"claude\", \"-p\"]"`. No shell runs it: pipes, `&&`, and `$VAR` do not work.
+- `command`: the program and its arguments, as a list, for example `["claude", "-p"]`. No shell runs it: pipes, `&&`, and `$VAR` do not work.
 - `timeout` (optional): the longest run, for example `10m`. The default is `10m`.
 
 The agent gets the prompt on stdin. The vault reads its last message from stdout, or from the file `{out}` if the command wrote it. These tokens are replaced in each argument:

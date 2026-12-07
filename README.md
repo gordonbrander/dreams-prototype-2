@@ -36,11 +36,12 @@ dreams note get notes/sleep.md
 
 The vault is the folder `~/.dreams`. Pass `--vault DIR` or set `DREAMS_VAULT` to use another one. `init` creates the vault and seeds the built-in runners, skills, prompts, and tasks. Any other command also creates the vault on first use.
 
-`note get` prints the note as a document of its concept, here `note`, in its path's format:
+`note get` prints the note as a document of its concept, here `note`, in its path's format. Keys starting with `_` are the document's own: which concept it is, and which entity:
 
 ```
 ---
-concept: note
+_concept: note
+_entity: did:key:z6Mk6zmj…
 tag:
 - habits
 - health
@@ -117,7 +118,7 @@ In Markdown, the text after the frontmatter is `content`. In the frontmatter:
   This writes `me.health/half-life-hours = 5`.
 - Any other key goes in the domain `dreams.json`.
 
-`note put` on a path that exists updates that note. A document with a `concept` key is that concept's fields, all of them: a field it leaves out is cleared, and relations outside the concept keep their values. A document without one writes only the keys it has. The output of `note get` is valid input, so this is a full edit cycle:
+`note put` on a path that exists updates that note. A document with a `_concept` key is that concept's fields, all of them: a field it leaves out is cleared, and relations outside the concept keep their values. A document without one writes only the keys it has. The output of `note get` is valid input, so this is a full edit cycle:
 
 ```
 dreams note get notes/sleep.md > sleep.md
@@ -125,10 +126,10 @@ $EDITOR sleep.md
 dreams note put notes/sleep.md sleep.md
 ```
 
-To rename a note, put its raw form at the new path. The `entity` line in the frontmatter says which note it is:
+To rename a note, put its document at the new path. The `_entity` line says which note it is:
 
 ```
-dreams note get --raw notes/caffeine.md > c.md
+dreams note get notes/caffeine.md > c.md
 dreams note put notes/coffee.md c.md
 ```
 
@@ -497,7 +498,7 @@ dreams export ~/links --concept bookmark    # only bookmarks
 A file's path relative to the folder is its note's path. Importing again updates the same notes. In JSON and YAML:
 
 - `title`, `content`, and `tags` are the note's fields.
-- `concept: <name>` makes the document that concept's fields by name, checked like a write through it. An entity field takes a path: `runner: runners/claude.json`.
+- `_concept: <name>` makes the document that concept's fields by name, checked like a write through it. An entity field takes a path: `runner: runners/claude.json`. `_entity` names the entity, so a document keeps its id when imported elsewhere, and renames its note when put at a new path. A concept's field names never start with `_`.
 - A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `note get --raw` writes.
 - A string `dreams:///<path>` is a link to the note at that path.
 - Other keys go in the `--domain` (default `dreams.json`), as `<domain>/<key in kebab-case>`. A key that is not a valid relation name is reported and skipped, not renamed.

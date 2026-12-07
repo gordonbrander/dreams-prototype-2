@@ -1,5 +1,5 @@
 ---
-concept: skill
+_concept: skill
 name: daily-note
 description: "Create, add to, or find daily notes: one note per day, with the date as its path. Use when the user mentions today's note, a daily note, a journal, or a log for a day."
 ---

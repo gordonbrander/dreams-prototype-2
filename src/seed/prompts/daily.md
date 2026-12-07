@@ -1,5 +1,5 @@
 ---
-concept: prompt
+_concept: prompt
 name: daily
 description: "Add text to today's daily note."
 ---

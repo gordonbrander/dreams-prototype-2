@@ -122,6 +122,9 @@ pub async fn define(vault: &Vault, name: &str, concept: &Json) -> Result<(Entity
         return Err(Error::invalid(format!("{name} is a built-in concept; choose another name")));
     }
     let concept = Json::Object(crate::notation::parse(concept)?);
+    if let Some(field) = concept["with"].as_object().into_iter().flatten().map(|(f, _)| f).find(|f| f.starts_with('_')) {
+        return Err(Error::invalid(format!("field {field:?}: names starting with _ are reserved for documents")));
+    }
     let parsed = descriptor(name, &concept)?;
     let declared = attributes(vault).await?;
     let mut warnings = Vec::new();
@@ -209,6 +212,16 @@ pub async fn put(vault: &Vault, name: &str, put: Put, trusted: bool) -> Result<E
         }
         let as_type = attribute["as"].as_str();
         let pick = pick_of(attribute);
+        // A JSON-text attribute takes the JSON itself, stored as its text.
+        let as_text;
+        let json = match json {
+            Json::Null | Json::String(_) => json,
+            j if concepts::JSON_TEXT.contains(&the) => {
+                as_text = Json::String(j.to_string());
+                &as_text
+            }
+            j => j,
+        };
         let items: Vec<&Json> = match json {
             Json::Null => vec![],
             Json::Array(items) => items.iter().collect(),
@@ -311,7 +324,7 @@ pub async fn read(vault: &Vault, name: &str, this: &Entity) -> Result<Option<Map
     for row in &rows {
         for f in &fields {
             if let Ok(Binding::Present(v)) = row.source().lookup(&Term::<Any>::var(f.as_str())) {
-                let v = to_json(&v);
+                let v = shown(&with_the(&concept, f), to_json(&v));
                 let seen = values.entry(f.as_str()).or_default();
                 if !seen.contains(&v) {
                     seen.push(v);
@@ -320,13 +333,29 @@ pub async fn read(vault: &Vault, name: &str, this: &Entity) -> Result<Option<Map
         }
     }
     let mut out = Map::new();
-    out.insert("entity".into(), json!(this.to_string()));
-    out.insert("concept".into(), json!(canonical(name)));
+    out.insert("_entity".into(), json!(this.to_string()));
+    out.insert("_concept".into(), json!(canonical(name)));
     for (f, vs) in values {
         let many = concept["with"][f]["pick"] == "all:";
         out.insert(f.into(), if many { Json::Array(vs) } else { vs.into_iter().next().unwrap_or(Json::Null) });
     }
     Ok(Some(out))
+}
+
+fn with_the(concept: &Json, field: &str) -> String {
+    concept["with"][field]["the"].as_str().unwrap_or_default().to_string()
+}
+
+/// A JSON-text attribute's value as its JSON, when that JSON prints back as
+/// exactly the stored text; any other value as it is.
+fn shown(the: &str, v: Json) -> Json {
+    match &v {
+        Json::String(s) if concepts::JSON_TEXT.contains(&the) => match serde_json::from_str::<Json>(s) {
+            Ok(j) if serde_json::to_string(&j).ok().as_deref() == Some(s.as_str()) => j,
+            _ => v,
+        },
+        _ => v,
+    }
 }
 
 /// The schema notes concepts used to be: each `schemas/` note whose content

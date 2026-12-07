@@ -58,6 +58,12 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
     ]
 }
 
+/// Text attributes that hold JSON: concept reads show their values as JSON,
+/// and concept writes take JSON for them.
+// ponytail: a fixed list, so user concepts can't opt in; the upgrade is a
+// dreams.attribute/format fact on the attribute's identity, seeded from this.
+pub const JSON_TEXT: [&str; 2] = [crate::runner::COMMAND, crate::task::WHEN];
+
 /// Built-in attributes that belong to no concept, in formal notation.
 pub fn attributes() -> Vec<Json> {
     vec![serde_json::to_value(<entity::Concept as Descriptor<AttributeDescriptor>>::descriptor()).expect("an attribute descriptor serializes")]

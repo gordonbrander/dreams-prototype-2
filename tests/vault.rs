@@ -306,16 +306,15 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     assert_eq!(inbox.text("dreams.json/started-at"), Some("x"), "camelCase keys become kebab-case");
     assert!(report[2].skipped.iter().any(|s| s.contains("bad-key!")), "{:?}", report[2].skipped);
 
-    // Export and re-import into a fresh vault: same facts, the runner linked by its path.
+    // Export and re-import into a fresh vault: same facts, same entities.
     let out = s.0.join("export");
     export(&v, &out, None).await.unwrap();
     let s2 = Sandbox::new();
     let v2 = Vault::open(&s2.0).await.unwrap();
     import(&v2, &read_dir(&out).unwrap(), &Options::default()).await.unwrap();
     let again = entity::get(&v2, "tasks/brief.json").await.unwrap();
-    let runner2 = entity::get(&v2, "runners/claude.json").await.unwrap();
-    assert_eq!(again.first("dreams.task/runner"), Some(&dialog_artifacts::Value::Entity(runner2.entity)));
-    for the in ["dreams.entity/concept", "dreams.note/title", "dreams.task/every", "dreams.task/prompt"] {
+    assert_eq!(again.entity, task.entity);
+    for the in ["dreams.entity/concept", "dreams.note/title", "dreams.task/every", "dreams.task/prompt", "dreams.task/runner"] {
         assert_eq!(again.facts.get(the), task.facts.get(the), "{the}");
     }
 }

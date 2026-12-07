@@ -39,6 +39,7 @@ async fn export_writes_concept_documents_that_import_back() {
         .field("content", json!("Summary"));
     let bm = concept::put(&v, "bookmark", bookmark, false).await.unwrap();
     concept::put(&v, "daily", Put::at("2026-12-07.md").field("intention", json!("rest")), false).await.unwrap();
+    entity::put(&v, entity::Put::at("notes/j.md").with("dreams.note/title", Set::text(r#"["x"]"#)), true).await.unwrap();
     let raw = entity::Put::at("notes/a.md").with("dreams.note/title", Set::text("A")).with("me.test/mood", Set::text("calm"));
     entity::put(&v, raw, true).await.unwrap();
     let book = json!({"description": "A book", "with": {"author": {"the": "me.books/author", "as": "text:", "description": "Who"}}});
@@ -48,14 +49,18 @@ async fn export_writes_concept_documents_that_import_back() {
     let out = a.0.join("out");
     export(&v, &out, None).await.unwrap();
     let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
-    assert!(read("bookmarks/ex.md").contains("concept: bookmark\n"));
-    assert!(read("tasks/brief.json").contains("\"concept\": \"task\""));
+    assert!(read("bookmarks/ex.md").contains("_concept: bookmark\n"));
+    assert!(read("tasks/brief.json").contains("\"_concept\": \"task\""));
     assert!(read("tasks/brief.json").contains("\"runner\": \"runners/claude.json\""), "a link is its note's path");
     let daily = read("2026-12-07.md");
-    assert!(daily.contains("concept: daily\n") && daily.contains("intention: rest") && !daily.contains("date:"), "{daily}");
+    assert!(daily.contains("_concept: daily\n") && daily.contains("intention: rest") && !daily.contains("date:"), "{daily}");
     let note = read("notes/a.md");
-    assert!(note.contains("concept: note\n") && note.contains("title: A") && !note.contains("mood"), "{note}");
-    assert_eq!(read("books/dispossessed.yaml"), "author: Le Guin\nconcept: book\n");
+    assert!(note.contains("_concept: note\n") && note.contains("title: A") && !note.contains("mood"), "{note}");
+    let book_file = read("books/dispossessed.yaml");
+    assert!(book_file.starts_with("_concept: book\n_entity: did:key:") && book_file.ends_with("author: Le Guin\n"), "{book_file}");
+    let claude = read("runners/claude.json");
+    assert!(claude.contains("\"command\": [\n    \"claude\","), "an argv shows as a list: {claude}");
+    assert!(read("notes/j.md").contains("title: '[\"x\"]'"), "only declared JSON text is parsed");
 
     // Into a fresh vault and out again: the same files, the same default concepts.
     let v2 = Vault::open(&b.0).await.unwrap();
@@ -69,6 +74,7 @@ async fn export_writes_concept_documents_that_import_back() {
     export(&v2, &out2, None).await.unwrap();
     assert_eq!(files(&out), files(&out2));
     let e2 = entity::find(&v2, "bookmarks/ex.md").await.unwrap().unwrap();
+    assert_eq!(e2, bm, "_entity keeps ids");
     assert_eq!(v2.values(&e2, entity::CONCEPT).await.unwrap(), [Value::String("bookmark".into())]);
 
     // The document is the whole lens: a field left out is cleared, facts outside the lens stay.
@@ -78,6 +84,11 @@ async fn export_writes_concept_documents_that_import_back() {
     let f = entity::load(&v, &bm).await.unwrap();
     assert!(f.values("dreams.note/tag").is_empty() && f.text("me.test/rating") == Some("5"), "{:?}", f.facts);
 
+    // A document put at a new path is the same note, moved.
+    import(&v, &[("notes/moved.md".into(), read("notes/a.md"))], &Options::default()).await.unwrap();
+    assert!(entity::find(&v, "notes/a.md").await.unwrap().is_none());
+    assert_eq!(entity::get(&v, "notes/moved.md").await.unwrap().text("me.test/mood"), Some("calm"));
+
     // --concept: only that concept's instances.
     let only = a.0.join("only");
     export(&v, &only, Some("bookmark")).await.unwrap();
@@ -85,5 +96,5 @@ async fn export_writes_concept_documents_that_import_back() {
 
     // No longer a bookmark: shown as a note.
     entity::put(&v, entity::Put { entity: Some(bm.clone()), ..Default::default() }.with("dreams.bookmark/url", Set { values: vec![], pick: dialog_artifacts::Pick::Last }), true).await.unwrap();
-    assert_eq!(document(&v, &bm, None).await.unwrap().unwrap()["concept"], "note");
+    assert_eq!(document(&v, &bm, None).await.unwrap().unwrap()["_concept"], "note");
 }

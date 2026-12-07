@@ -145,7 +145,7 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
 /// The entity a document writes: the one at its path, the one it names,
 /// one derived from its path when seeding, or a new one.
 async fn entity_for(vault: &Vault, path: &str, doc: &Map<String, Json>, opts: &Options) -> Result<Entity> {
-    Ok(match (entity::find(vault, path).await?, doc.get("entity").and_then(Json::as_str)) {
+    Ok(match (entity::find(vault, path).await?, doc.get("_entity").and_then(Json::as_str)) {
         (Some(e), _) => e,
         (None, Some(e)) => value::entity(e)?,
         (None, None) if opts.derive_ids => Entity::of(&("dreams", path)),
@@ -169,13 +169,13 @@ async fn import_one(
         Some(e) => e.clone(),
         None => entity_for(vault, path, &doc, opts).await?,
     };
-    if let Some(name) = doc.get("concept").and_then(Json::as_str) {
+    if let Some(name) = doc.get("_concept").and_then(Json::as_str) {
         return import_typed(vault, path, &entity, name, &doc, entities).await;
     }
     let mut raw: BTreeMap<String, Json> = BTreeMap::new();
     let mut children = Vec::new();
     for (key, v) in doc {
-        if key == "entity" {
+        if key == "_entity" {
             continue;
         }
         match (key.as_str(), &v) {
@@ -248,9 +248,7 @@ async fn import_typed(
             continue;
         };
         let linked = value::kind(attribute["as"].as_str().unwrap_or_default()) == "entity:";
-        // An ordered list of strings in a one-value text field, like a runner's argv: JSON text (SPEC §7.3).
         let v = match v {
-            Json::Array(_) if attribute["as"] == "text:" && attribute["pick"] != "all:" => json!(v.to_string()),
             Json::Array(items) if linked => Json::Array(items.iter().map(link).collect()),
             v if linked => link(v),
             v => v.clone(),
@@ -258,7 +256,7 @@ async fn import_typed(
         put.fields.insert(key.clone(), v);
     }
     for key in doc.keys() {
-        if !["concept", "entity"].contains(&key.as_str()) && !put.fields.contains_key(key) {
+        if !["_concept", "_entity"].contains(&key.as_str()) && !put.fields.contains_key(key) {
             put.fields.insert(key.clone(), doc[key].clone());
         }
     }
@@ -447,7 +445,7 @@ pub async fn document(vault: &Vault, e: &Entity, concept: Option<&str>) -> Resul
     let stored = entity::load(vault, e).await?;
     let mut doc = Map::new();
     for (field, v) in fields {
-        if field == "concept" {
+        if field.starts_with('_') {
             doc.insert(field, v);
             continue;
         }

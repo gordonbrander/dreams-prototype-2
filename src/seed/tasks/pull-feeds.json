@@ -1,5 +1,5 @@
 {
-  "concept": "task",
+  "_concept": "task",
   "title": "Pull feeds",
   "runner": "dreams:///runners/feeds.json",
   "every": "12h",

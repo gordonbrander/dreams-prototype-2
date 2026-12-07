@@ -1,5 +1,5 @@
 ---
-concept: prompt
+_concept: prompt
 name: brief
 description: "Make today's brief and show it."
 ---

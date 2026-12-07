@@ -96,9 +96,9 @@ async fn a_document_that_names_its_concept_is_written_through_it() {
     use dreams::import::{Options, import};
     let (_s, v) = seeded().await;
     let docs = vec![
-        ("tasks/mine.json".to_string(), r#"{"concept": "task", "runner": "dreams:///runners/mine.json", "every": "1h", "prompt": "go"}"#.to_string()),
-        ("runners/mine.json".to_string(), r#"{"concept": "runner", "command": ["cat"]}"#.to_string()),
-        ("tasks/bad.json".to_string(), r#"{"concept": "task", "every": "1h"}"#.to_string()),
+        ("tasks/mine.json".to_string(), r#"{"_concept": "task", "runner": "dreams:///runners/mine.json", "every": "1h", "prompt": "go"}"#.to_string()),
+        ("runners/mine.json".to_string(), r#"{"_concept": "runner", "command": ["cat"]}"#.to_string()),
+        ("tasks/bad.json".to_string(), r#"{"_concept": "task", "every": "1h"}"#.to_string()),
         ("notes/loose.json".to_string(), r#"{"rating": 4, "colors": ["red"]}"#.to_string()),
     ];
     let results = import(&v, &docs, &Options::default()).await.unwrap();
@@ -147,6 +147,10 @@ async fn an_entity_keeps_the_concept_it_was_last_written_through() {
     let plain = concept::put(&v, "note", Put::at("notes/p.md").field("title", json!("P")), false).await.unwrap();
     assert!(concept_of(plain).await.is_empty());
 
-    // Only dreams writes it.
-    assert!(entity::writable(entity::CONCEPT, false).is_err());
+    // A raw write may state it too: it is intent, not something dreams computes.
+    assert!(entity::writable(entity::CONCEPT, false).is_ok());
+
+    // `_` names are the documents' own keys, never a field.
+    let reserved = json!({"description": "x", "with": {"_id": {"the": "me.x/id", "as": "text:"}}});
+    assert!(concept::define(&v, "reserved", &reserved).await.is_err());
 }

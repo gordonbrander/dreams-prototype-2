@@ -21,7 +21,7 @@ use crate::vault::{self, Vault, assert};
 pub const CONCEPT: &str = "dreams.entity/concept";
 
 /// Attributes dreams maintains: written by dreams, never by a client.
-const MANAGED: [&str; 7] = [LINK, DANGLING, XLINK, CREATED, vault::UPDATED, vault::BY, CONCEPT];
+const MANAGED: [&str; 6] = [LINK, DANGLING, XLINK, CREATED, vault::UPDATED, vault::BY];
 
 pub fn is_managed(the: &str) -> bool {
     MANAGED.contains(&the)
@@ -70,7 +70,7 @@ impl Facts {
     /// `content` apart as the Markdown body.
     pub fn to_json(&self) -> Map<String, Json> {
         let mut out = Map::new();
-        out.insert("entity".into(), json!(self.entity.to_string()));
+        out.insert("_entity".into(), json!(self.entity.to_string()));
         let mut content = None;
         for (the, values) in &self.facts {
             if the == CONTENT {

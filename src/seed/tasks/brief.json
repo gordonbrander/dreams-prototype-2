@@ -1,5 +1,5 @@
 {
-  "concept": "task",
+  "_concept": "task",
   "title": "Daily brief",
   "runner": "dreams:///runners/claude.json",
   "every": "1d",

@@ -1,5 +1,5 @@
 {
-  "concept": "runner",
+  "_concept": "runner",
   "title": "Pull every feed",
   "command": [
     "{exe}",

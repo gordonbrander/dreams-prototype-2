@@ -46,7 +46,7 @@ fn a_note_round_trips_through_put_get_search_and_query() {
     assert!(s.ok(&["init"], "").contains("ok       skills/dialog.md"));
     s.ok(&["note", "put", "notes/a.md"], "---\ntitle: Alpha\ntags: [x]\n---\nhello [[notes/b.md]]\n");
     let md = s.ok(&["note", "get", "notes/a.md"], "");
-    assert!(md.starts_with("---\nconcept: note\n") && md.contains("title: Alpha\n") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
+    assert!(md.starts_with("---\n_concept: note\n_entity: did:key:") && md.contains("title: Alpha\n") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
 
     // What `get` prints, `put` takes back: the same document.
     s.ok(&["note", "put", "notes/a.md"], &md);
@@ -98,7 +98,7 @@ fn import_export_and_mcp_json() {
     let out = s.dir.with_extension("out");
     s.ok(&["export", out.to_str().unwrap()], "");
     let x = std::fs::read_to_string(out.join("notes/x.md")).unwrap();
-    assert!(x.contains("concept: note\n") && x.contains("title: X\n") && !x.contains("mood"), "a note's document has its note fields: {x}");
+    assert!(x.contains("_concept: note\n") && x.contains("title: X\n") && !x.contains("mood"), "a note's document has its note fields: {x}");
     assert!(out.join("skills/dialog.md").exists());
 
     let entry = s.json(&["mcp-json"], "");

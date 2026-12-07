@@ -1,5 +1,5 @@
 ---
-concept: skill
+_concept: skill
 title: Dialog
 tag: [skill]
 name: dialog
