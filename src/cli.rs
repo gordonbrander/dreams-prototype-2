@@ -111,7 +111,11 @@ enum Command {
     /// Turn any URL into a feed: preview it, or --subscribe to save it. Also `feed list` and `feed pull`.
     Feed(FeedArgs),
     /// Fire every due task once, then exit.
-    Tick,
+    Tick {
+        /// An env file (KEY=value lines) webhooks' `$VARS` come from. Agents never see it.
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
     /// Folders this vault syncs with.
     #[command(subcommand)]
     Remote(RemoteCmd),
@@ -135,6 +139,9 @@ enum Command {
         interval: String,
         #[arg(long, default_value = "2s")]
         poll: String,
+        /// An env file (KEY=value lines) webhooks' `$VARS` come from. Agents never see it.
+        #[arg(long)]
+        env: Option<PathBuf>,
     },
 }
 
@@ -148,9 +155,9 @@ enum TaskCmd {
         runner: String,
         #[arg(long)]
         every: String,
-        /// The prompt, or `-` to read it from stdin.
+        /// The prompt, or `-` to read it from stdin. A webhook reads none.
         #[arg(long)]
-        prompt: String,
+        prompt: Option<String>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -188,6 +195,9 @@ enum TaskCmd {
         task: String,
         #[arg(long)]
         now: bool,
+        /// An env file (KEY=value lines) webhooks' `$VARS` come from. Agents never see it.
+        #[arg(long)]
+        env: Option<PathBuf>,
     },
     /// A task's receipts, newest first.
     Runs { task: String },
@@ -306,7 +316,11 @@ enum PeerCmd {
 #[derive(Subcommand)]
 enum DaemonCmd {
     /// Start the daemon at login and keep it running (launchd or systemd).
-    Install,
+    Install {
+        /// An env file for webhooks' `$VARS`: its path, not its values, goes in the service file.
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
     /// Stop it and remove it.
     Uninstall,
 }
@@ -733,21 +747,22 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let v = open(&dir, &cli.session).await?;
             print_json(out, &peer::publish(&v, &href).await?)?;
         }
-        Command::Tick => {
+        Command::Tick { env } => {
             let v = open(&dir, &cli.session).await?;
-            print_json(out, &task::tick(&v).await?)?;
+            print_json(out, &task::tick_with(&v, &mut task::Watches::default(), env.as_deref()).await?)?;
         }
-        Command::Daemon { action, interval, poll } => match action {
-            Some(DaemonCmd::Install) => {
+        Command::Daemon { action, interval, poll, env } => match action {
+            Some(DaemonCmd::Install { env }) => {
                 open(&dir, &cli.session).await?;
-                daemon::install(&dir, &std::env::current_exe()?, out)?;
+                let env = env.map(std::path::absolute).transpose()?;
+                daemon::install(&dir, &std::env::current_exe()?, env.as_deref(), out)?;
             }
             Some(DaemonCmd::Uninstall) => daemon::uninstall(&dir, out)?,
             None => {
                 install_tracing("info");
                 let v = open(&dir, &cli.session).await?;
                 let secs = |t: &str| runner::parse_duration(t).map(std::time::Duration::from_secs);
-                daemon::run(&v, secs(&interval)?, secs(&poll)?).await?;
+                daemon::run(&v, secs(&interval)?, secs(&poll)?, env.as_deref()).await?;
             }
         },
     }
@@ -765,7 +780,10 @@ async fn task_cmd(
     match cmd {
         TaskCmd::Add { path, runner, every, prompt, title, cwd, when, tag, glob, concept } => {
             runner::parse_duration(&every)?;
-            let prompt = if prompt == "-" { read_text(Path::new("-"), stdin)? } else { prompt };
+            let prompt = match prompt.as_deref() {
+                Some("-") => Some(read_text(Path::new("-"), stdin)?),
+                _ => prompt,
+            };
             let when = match when {
                 Some(file) => Some(read_text(&file, stdin)?),
                 None if tag.is_some() || glob.is_some() || concept.is_some() => {
@@ -773,8 +791,10 @@ async fn task_cmd(
                 }
                 None => None,
             };
-            let mut put =
-                concept::Put::at(&path).field("runner", json!(runner)).field("every", json!(every)).field("prompt", json!(prompt));
+            let mut put = concept::Put::at(&path).field("runner", json!(runner)).field("every", json!(every));
+            if let Some(p) = prompt {
+                put = put.field("prompt", json!(p));
+            }
             if let Some(w) = when {
                 notation::parse(&Json::String(w.clone()))?;
                 put = put.field("when", json!(w));
@@ -836,11 +856,11 @@ async fn task_cmd(
             let e = entity::resolve(v, &href).await?;
             print_json(out, &task::evaluate(v, &e, vault::now_ms()).await?)?;
         }
-        TaskCmd::Run { task: href, now } => {
+        TaskCmd::Run { task: href, now, env } => {
             if now {
                 let e = entity::resolve(v, &href).await?;
                 let eval = task::evaluate(v, &e, vault::now_ms()).await?;
-                print_json(out, &task::fire(v, &eval, vault::now_ms(), true).await?)?;
+                print_json(out, &task::fire(v, &eval, vault::now_ms(), true, env.as_deref()).await?)?;
             } else {
                 task::request_run(v, &href).await?;
                 writeln!(out, "{href} fires on the next tick")?;

@@ -30,6 +30,7 @@ use crate::concept::{self, Put};
 use crate::entity::{self, Facts};
 use crate::note;
 use crate::runner::{self, Context, Outcome, Runner};
+use crate::webhook::{self, Webhook};
 use crate::text::truncate_bytes;
 use crate::value;
 use crate::vault::{self, Body, Vault, assert, now_ms};
@@ -41,6 +42,7 @@ pub const WHEN: &str = "dreams.task/when";
 pub const CWD: &str = "dreams.task/cwd";
 pub const RUN_TASK: &str = "dreams.run/task";
 pub const RUN_VERSION: &str = "dreams.run/version";
+pub const RUN_ERROR: &str = "dreams.run/error";
 
 /// Agent output above this is cut, and the run records the cut.
 pub const MAX_CONTENT_BYTES: usize = 512 * 1024;
@@ -57,10 +59,55 @@ pub async fn entities(vault: &Vault) -> Result<Vec<Entity>> {
     Ok(vault.members(Query::<Task>::default()).await?.into_iter().map(|t| t.this).collect())
 }
 
+/// What a task's `runner` links: a command that runs an agent, or a webhook.
+#[derive(Debug, Clone)]
+pub enum Executor {
+    Command(Runner),
+    Webhook(Webhook),
+}
+
+impl Executor {
+    /// The runner or webhook `entity`, when it is one.
+    pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Executor>> {
+        if let Some(r) = runner::of(vault, entity).await? {
+            return Ok(Some(Executor::Command(r)));
+        }
+        Ok(webhook::of(vault, entity).await?.map(Executor::Webhook))
+    }
+
+    pub fn path(&self) -> &str {
+        match self {
+            Executor::Command(r) => &r.path.0,
+            Executor::Webhook(h) => &h.path.0,
+        }
+    }
+
+    pub fn timeout(&self) -> &str {
+        match self {
+            Executor::Command(r) => r.timeout(),
+            Executor::Webhook(h) => h.timeout(),
+        }
+    }
+
+    pub fn timeout_secs(&self) -> Result<u64> {
+        match self {
+            Executor::Command(r) => r.timeout_secs(),
+            Executor::Webhook(h) => h.timeout_secs(),
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Executor::Command(r) => r.check(),
+            Executor::Webhook(h) => h.check(),
+        }
+    }
+}
+
 /// A live task and its runner, and the version they make.
 pub struct Loaded {
     pub task: Task,
-    pub runner: std::result::Result<Runner, String>,
+    pub runner: std::result::Result<Executor, String>,
     /// The task version, and the facts that write it with its runner
     /// version. None when the runner is missing or broken.
     pub version: Option<(Entity, Vec<Instruction>)>,
@@ -70,9 +117,9 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
     let task = vault.members(Query::<Task> { this: entity.clone().into(), ..Default::default() }).await?;
     let task = task.into_iter().next().ok_or_else(|| Error::not_found(entity.to_string()))?;
     task.check()?;
-    let runner = match runner::of(vault, &task.runner.0).await? {
+    let runner = match Executor::of(vault, &task.runner.0).await? {
         Some(r) => r.check().map(|()| r).map_err(|e| e.to_string()),
-        None => Err(format!("the runner of {} does not exist", task.path.0)),
+        None => Err(format!("the runner of {} does not exist, or is not a runner or a webhook", task.path.0)),
     };
     let version = runner.as_ref().ok().map(|r| make_version(&task, r));
     Ok(Loaded { task, runner, version })
@@ -84,13 +131,25 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
 pub const SOURCE: &str = "dreams.version/source";
 
 /// The task version of `task` with `runner`, and the facts that write it
-/// and the runner's version.
-fn make_version(task: &Task, runner: &Runner) -> (Entity, Vec<Instruction>) {
-    let r = concepts::RunnerVersion::of(runner);
+/// and the runner's or webhook's version.
+fn make_version(task: &Task, runner: &Executor) -> (Entity, Vec<Instruction>) {
+    let mut changes = Changes::new();
+    let r = match runner {
+        Executor::Command(r) => {
+            let v = concepts::RunnerVersion::of(r);
+            let id = v.this.clone();
+            Statement::assert(v, &mut changes);
+            id
+        }
+        Executor::Webhook(h) => {
+            let v = concepts::WebhookVersion::of(h);
+            let id = v.this.clone();
+            Statement::assert(v, &mut changes);
+            id
+        }
+    };
     let t = concepts::TaskVersion::of(task, &r);
     let id = t.this.clone();
-    let mut changes = Changes::new();
-    Statement::assert(r, &mut changes);
     Statement::assert(t, &mut changes);
     (id, changes.into_iter().collect())
 }
@@ -101,15 +160,26 @@ async fn task_version(vault: &Vault, version: &Entity) -> Result<Option<concepts
     Ok(found.into_iter().find(concepts::TaskVersion::intact))
 }
 
-/// The task and runner a version froze, with the live task's entity, path
-/// and title, so runs keep its session and receipt folder, and the live
-/// runner's. A deleted runner stops the version too.
-async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(Task, Runner)> {
+/// The task and runner (or webhook) a version froze, with the live task's
+/// entity, path and title, so runs keep its session and receipt folder,
+/// and the live runner's. A deleted runner stops the version too.
+async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(Task, Executor)> {
     let altered = || Error::invalid(format!("version {version} is missing or was altered; deploy again"));
     let v = task_version(vault, version).await?.ok_or_else(altered)?;
-    let r = vault.members(Query::<concepts::RunnerVersion> { this: v.runner.0.clone().into(), ..Default::default() }).await?;
-    let r = r.into_iter().find(concepts::RunnerVersion::intact).ok_or_else(altered)?;
-    let source = runner::of(vault, &r.source.0).await?.ok_or_else(|| Error::invalid("its runner was deleted"))?;
+    let this = || v.runner.0.clone().into();
+    let r = vault.members(Query::<concepts::RunnerVersion> { this: this(), ..Default::default() }).await?;
+    let runner = match r.into_iter().find(concepts::RunnerVersion::intact) {
+        Some(r) => {
+            let source = runner::of(vault, &r.source.0).await?.ok_or_else(|| Error::invalid("its runner was deleted"))?;
+            Executor::Command(Runner { command: r.command, timeout: r.timeout, ..source })
+        }
+        None => {
+            let h = vault.members(Query::<concepts::WebhookVersion> { this: this(), ..Default::default() }).await?;
+            let h = h.into_iter().find(concepts::WebhookVersion::intact).ok_or_else(altered)?;
+            let source = webhook::of(vault, &h.source.0).await?.ok_or_else(|| Error::invalid("its webhook was deleted"))?;
+            Executor::Webhook(Webhook { url: h.url, method: h.method, header: h.header, body: h.body, timeout: h.timeout, ..source })
+        }
+    };
     let task = Task {
         this: live.this.clone(),
         path: live.path.clone(),
@@ -121,7 +191,6 @@ async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(T
         cwd: v.cwd,
     };
     task.check()?;
-    let runner = Runner { command: r.command, timeout: r.timeout, ..source };
     runner.check()?;
     Ok((task, runner))
 }
@@ -153,6 +222,9 @@ pub struct State {
     /// The run in progress: what to record when its receipt exists.
     #[serde(skip)]
     pub pending: Option<Pending>,
+    /// Runs in a row that failed. A failed run keeps its rows for the next
+    /// one; the `MAX_ATTEMPTS`th gives up on them.
+    pub failures: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,14 +260,30 @@ pub struct Deploy {
     /// The task version a deploy freezes: the id of exactly what is shown.
     pub version: String,
     pub runner: String,
+    /// A runner's argv; empty for a webhook.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    /// A webhook's request, as written: `$VARS` unexpanded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<Request>,
     pub every: String,
     pub when: Option<String>,
-    pub prompt: String,
+    pub prompt: Option<String>,
     pub cwd: Option<String>,
     pub timeout: String,
     /// What is deployed now: dormant, deployed, disabled, or changed (another version is deployed).
     pub now: String,
+}
+
+/// A webhook's request, as a deploy shows it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 impl Deploy {
@@ -207,12 +295,27 @@ impl Deploy {
             let _ = writeln!(text, "  when:    {}", w.replace('\n', " "));
         }
         let _ = writeln!(text, "  runner:  {}", self.runner);
-        let _ = writeln!(text, "  command: {}", self.command.join(" "));
+        match &self.webhook {
+            Some(w) => {
+                let _ = writeln!(text, "  request: {} {}", w.method, w.url);
+                if let Some(h) = &w.header {
+                    let _ = writeln!(text, "  headers: {h}");
+                }
+                if let Some(b) = &w.body {
+                    let _ = writeln!(text, "  body:    {b}");
+                }
+            }
+            None => {
+                let _ = writeln!(text, "  command: {}", self.command.join(" "));
+            }
+        }
         let _ = writeln!(text, "  cwd:     {}", self.cwd.as_deref().unwrap_or("workspace (default)"));
         let _ = writeln!(text, "  timeout: {}", self.timeout);
-        text.push_str("  prompt:\n");
-        for line in self.prompt.lines() {
-            let _ = writeln!(text, "    {line}");
+        if let Some(prompt) = &self.prompt {
+            text.push_str("  prompt:\n");
+            for line in prompt.lines() {
+                let _ = writeln!(text, "    {line}");
+            }
         }
         text
     }
@@ -258,12 +361,24 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
             entity: entity.to_string(),
             now: now.into(),
             version,
-            command: runner.argv()?,
+            command: match &runner {
+                Executor::Command(r) => r.argv()?,
+                Executor::Webhook(_) => Vec::new(),
+            },
+            webhook: match &runner {
+                Executor::Webhook(h) => Some(Request {
+                    method: h.method().to_string(),
+                    url: h.url.0.clone(),
+                    header: h.header.as_ref().map(|x| x.0.clone()),
+                    body: h.body.as_ref().map(|x| x.0.clone()),
+                }),
+                Executor::Command(_) => None,
+            },
             timeout: runner.timeout().to_string(),
-            runner: runner.path.0,
+            runner: runner.path().to_string(),
             every: task.every.0,
             when: task.when.map(|w| w.0),
-            prompt: task.prompt.0,
+            prompt: task.prompt.map(|p| p.0),
             cwd: task.cwd.map(|c| c.0),
         });
     }
@@ -412,7 +527,7 @@ pub struct Evaluation {
     pub task: Option<Task>,
     #[serde(skip)]
     #[schemars(skip)]
-    pub runner: Option<Runner>,
+    pub runner: Option<Executor>,
     /// The task version that runs: the deployed one, or for a task not
     /// deployed here, the one the live task makes. Empty without a runner.
     #[serde(skip)]
@@ -536,7 +651,7 @@ async fn evaluate_with(vault: &Vault, watches: &mut Watches, entity: &Entity, no
 /// with `when`, the rows that changed.
 pub fn prompt_text(eval: &Evaluation) -> String {
     let Some(task) = &eval.task else { return String::new() };
-    let mut text = task.prompt.0.clone();
+    let mut text = task.prompt.as_ref().map(|p| p.0.clone()).unwrap_or_default();
     if task.when.is_none() {
         return text;
     }
@@ -570,7 +685,7 @@ pub struct Fired {
 /// it anyway. A task with no state gets a disabled one, so a manual run of
 /// a dormant task does not start its schedule.
 async fn claim(vault: &Vault, eval: &Evaluation, task: &Task, now: u64, force: bool) -> Result<Option<Pending>> {
-    let lease = eval.runner.as_ref().map_or(Ok(0), Runner::timeout_secs)? * 1000 + 60_000;
+    let lease = eval.runner.as_ref().map_or(Ok(0), Executor::timeout_secs)? * 1000 + 60_000;
     for _ in 0..CLAIM_TRIES {
         let current = state(vault, &task.this).await?;
         let mut s = current.clone().unwrap_or(State { enabled_at: now, ..Default::default() });
@@ -593,12 +708,34 @@ async fn claim(vault: &Vault, eval: &Evaluation, task: &Task, now: u64, force: b
     Ok(None)
 }
 
-/// Record a finished run in the local repository: the rows it consumed
-/// become the ones seen, and the lease is released.
-async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option<String>) -> Result<()> {
+/// How many runs in a row may fail before the last gives up on the rows
+/// it was sent: its receipt is tagged `dead-letter` and lists them.
+pub const MAX_ATTEMPTS: u64 = 3;
+pub const DEAD_LETTER: &str = "dead-letter";
+
+/// How a run ended, for its schedule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ended {
+    /// It worked: its rows are seen.
+    Ok,
+    /// It failed: its rows stay unseen, so the next run gets them again.
+    Failed,
+    /// It failed `MAX_ATTEMPTS` times: its rows are seen, and its receipt is a dead letter.
+    Dead,
+}
+
+/// Record a finished run in the local repository, and release the lease.
+/// A run that worked or gave up makes its rows the ones seen; one that
+/// failed leaves them, so the next run is sent them again.
+async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option<String>, ended: Ended) -> Result<()> {
     let mut s = state(vault, task).await?.unwrap_or_default();
     s.last_run = pending.started;
-    s.rows = pending.rows.clone();
+    if ended == Ended::Failed {
+        s.failures += 1;
+    } else {
+        s.rows = pending.rows.clone();
+        s.failures = 0;
+    }
     s.lease_until = 0;
     s.pending = None;
     if let Some(session) = session {
@@ -607,30 +744,14 @@ async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option
     save(vault, task, &s).await
 }
 
-/// Claim, spawn, record. `None` when another process claimed the task
-/// first. Every failure after the claim lands in the receipt's `error`.
-pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Result<Option<Fired>> {
-    let task = eval.task.as_ref().ok_or_else(|| Error::invalid(eval.error.clone().unwrap_or_default()))?;
-    let Some(pending) = claim(vault, eval, task, now, force).await? else {
-        return Ok(None);
-    };
-    // A task not deployed here runs as it is now: store that version, so
-    // the receipt can link it.
-    if !eval.stored
-        && let Ok(Loaded { version: Some((v, facts)), .. }) = load(vault, &task.this).await
-        && v.to_string() == eval.version
-    {
-        vault.write_unstamped(facts).await?;
-    }
-    // The run writes as the task's own session, so its writes don't wake it.
+/// Run a runner's command: its last message, why it failed, and its exit code.
+async fn run_command(vault: &Vault, eval: &Evaluation, task: &Task, r: &Runner, run: &str) -> Result<(String, Vec<String>, Option<i32>)> {
     let context = task.this.to_string();
-    let agent = Vault::open_as(&vault.dir, &context).await?;
-    let ctx = Context::new(&vault.dir, &task.path.0, &pending.run, &context)?;
+    let ctx = Context::new(&vault.dir, &task.path.0, run, &context)?;
     let cwd = runner::work_dir(&vault.dir, task.cwd.as_ref().map(|c| c.0.as_str()));
-    let (outcome, timeout) = match (&eval.runner, std::fs::create_dir_all(&cwd)) {
-        (None, _) => (Outcome::failed(eval.error.clone().unwrap_or_default()), Duration::ZERO),
-        (Some(_), Err(e)) => (Outcome::failed(format!("creating {}: {e}", cwd.display())), Duration::ZERO),
-        (Some(r), Ok(())) => match (r.timeout_secs(), r.argv()) {
+    let (outcome, timeout) = match std::fs::create_dir_all(&cwd) {
+        Err(e) => (Outcome::failed(format!("creating {}: {e}", cwd.display())), Duration::ZERO),
+        Ok(()) => match (r.timeout_secs(), r.argv()) {
             (Ok(secs), Ok(argv)) => {
                 let timeout = Duration::from_secs(secs);
                 (runner::spawn(&ctx.resolve(&argv), &ctx.env(), &cwd, &prompt_text(eval), timeout).await, timeout)
@@ -644,7 +765,83 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     if cut {
         errors.push(format!("output truncated to {MAX_CONTENT_BYTES} bytes"));
     }
+    Ok((content, errors, outcome.exit_code))
+}
+
+/// Make a webhook's requests: one per row the `when` query gained, or one
+/// for a task without `when`. Each body is filled from the row's columns,
+/// then `task`, `run` and `prompt`.
+async fn run_webhook(eval: &Evaluation, task: &Task, hook: &Webhook, run: &str, env: Option<&std::path::Path>) -> (String, Vec<String>) {
+    let env = match env.map(runner::env_file).transpose() {
+        Ok(env) => env.unwrap_or_default(),
+        Err(e) => return (String::new(), vec![e.to_string()]),
+    };
+    let mut base = Map::new();
+    base.insert("task".into(), json!(task.path.0));
+    base.insert("run".into(), json!(run));
+    base.insert("prompt".into(), json!(task.prompt.as_ref().map(|p| p.0.as_str()).unwrap_or_default()));
+    let with_base = |row: &Json| {
+        let mut vars = row.as_object().cloned().unwrap_or_default();
+        vars.extend(base.clone());
+        vars
+    };
+    let requests = match &task.when {
+        Some(_) => eval.added.iter().map(with_base).collect(),
+        None => vec![base.clone()],
+    };
+    let sent = webhook::send(hook, requests, &env).await;
+    let (content, cut) = truncate_bytes(sent.content.as_bytes(), MAX_CONTENT_BYTES);
+    let mut errors: Vec<String> = sent.error.into_iter().collect();
+    if cut {
+        errors.push(format!("output truncated to {MAX_CONTENT_BYTES} bytes"));
+    }
+    (content, errors)
+}
+
+/// Claim, run, record. `None` when another process claimed the task
+/// first. Every failure after the claim lands in the receipt's `error`.
+/// `env` is the env file a webhook's `$VARS` come from; agents never see it.
+pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool, env: Option<&std::path::Path>) -> Result<Option<Fired>> {
+    let task = eval.task.as_ref().ok_or_else(|| Error::invalid(eval.error.clone().unwrap_or_default()))?;
+    let Some(pending) = claim(vault, eval, task, now, force).await? else {
+        return Ok(None);
+    };
+    // A task not deployed here runs as it is now: store that version, so
+    // the receipt can link it.
+    if !eval.stored
+        && let Ok(Loaded { version: Some((v, facts)), .. }) = load(vault, &task.this).await
+        && v.to_string() == eval.version
+    {
+        vault.write_unstamped(facts).await?;
+    }
+    // The run writes as the task's own session, so its writes don't wake it.
+    let agent = Vault::open_as(&vault.dir, &task.this.to_string()).await?;
+    let (mut content, errors, exit_code) = match &eval.runner {
+        None => (String::new(), vec![eval.error.clone().unwrap_or_default()], None),
+        Some(Executor::Command(r)) => run_command(vault, eval, task, r, &pending.run).await?,
+        Some(Executor::Webhook(h)) => {
+            let (content, errors) = run_webhook(eval, task, h, &pending.run, env).await;
+            (content, errors, None)
+        }
+    };
     let error = (!errors.is_empty()).then(|| errors.join("; "));
+    let failures = state(vault, &task.this).await?.map_or(0, |s| s.failures);
+    let ended = match &error {
+        None => Ended::Ok,
+        Some(_) if task.when.is_some() && failures + 1 >= MAX_ATTEMPTS => Ended::Dead,
+        Some(_) => Ended::Failed,
+    };
+    let mut tags = vec!["run"];
+    if ended == Ended::Dead {
+        tags.push(DEAD_LETTER);
+        let _ = write!(content, "\n\n---\nNot delivered, after {MAX_ATTEMPTS} attempts:\n");
+        for r in &eval.added {
+            let _ = writeln!(content, "+ {r}");
+        }
+        for r in &eval.removed {
+            let _ = writeln!(content, "- {r}");
+        }
+    }
     let mut fields = Map::new();
     fields.insert("task".into(), json!(task.this.to_string()));
     if !eval.version.is_empty() {
@@ -653,26 +850,32 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     fields.insert("peer".into(), json!(vault.session()));
     fields.insert("started".into(), json!(pending.started));
     fields.insert("finished".into(), json!(now_ms()));
-    fields.insert("exit-code".into(), json!(outcome.exit_code));
+    fields.insert("exit-code".into(), json!(exit_code));
     fields.insert("error".into(), json!(error));
     fields.insert("protected".into(), json!(true));
     fields.insert("title".into(), json!(format!("{} run", task.title.as_ref().map_or(&task.path.0, |t| &t.0))));
     fields.insert("content".into(), json!(content));
-    fields.insert("tag".into(), json!(["run"]));
+    fields.insert("tag".into(), json!(tags));
     let receipt = Put { path: Some(pending.run.clone()), fields, ..Default::default() };
     concept::put(&agent, "run", receipt, true).await?;
-    settle(vault, &task.this, &pending, Some(agent.session())).await?;
-    Ok(Some(Fired { task: task.path.0.clone(), run: pending.run, exit_code: outcome.exit_code, error }))
+    settle(vault, &task.this, &pending, Some(agent.session()), ended).await?;
+    Ok(Some(Fired { task: task.path.0.clone(), run: pending.run, exit_code, error }))
 }
 
 /// Finish runs whose receipt was written before a crash: the next tick
-/// moves the rows and releases the lease without running again.
+/// settles them as the receipt says, without running again.
 async fn recover(vault: &Vault, entity: &Entity) -> Result<()> {
     if let Some(s) = state(vault, entity).await?
         && let Some(p) = &s.pending
-        && entity::find(vault, &p.run).await?.is_some()
+        && let Some(receipt) = entity::find(vault, &p.run).await?
     {
-        settle(vault, entity, p, None).await?;
+        let receipt = entity::load(vault, &receipt).await?;
+        let ended = match receipt.text(RUN_ERROR) {
+            None | Some("") => Ended::Ok,
+            Some(_) if receipt.texts(note::TAG).iter().any(|t| t == DEAD_LETTER) => Ended::Dead,
+            Some(_) => Ended::Failed,
+        };
+        settle(vault, entity, p, None, ended).await?;
     }
     Ok(())
 }
@@ -688,11 +891,12 @@ pub struct TickReport {
 
 /// One pass over every task. Sequential; one failure never stops the others.
 pub async fn tick(vault: &Vault) -> Result<TickReport> {
-    tick_with(vault, &mut Watches::default()).await
+    tick_with(vault, &mut Watches::default(), None).await
 }
 
-/// `tick`, keeping the `when` queries standing in `watches` between ticks.
-pub async fn tick_with(vault: &Vault, watches: &mut Watches) -> Result<TickReport> {
+/// `tick`, keeping the `when` queries standing in `watches` between ticks,
+/// with webhooks' `$VARS` from the env file `env`.
+pub async fn tick_with(vault: &Vault, watches: &mut Watches, env: Option<&std::path::Path>) -> Result<TickReport> {
     let mut report = TickReport::default();
     let now = now_ms();
     for entity in entities(vault).await? {
@@ -705,7 +909,7 @@ pub async fn tick_with(vault: &Vault, watches: &mut Watches) -> Result<TickRepor
                 continue;
             }
         };
-        match fire(vault, &eval, now, false).await {
+        match fire(vault, &eval, now, false, env).await {
             Ok(Some(f)) => report.fired.push(f),
             Ok(None) => report.skipped.push(eval.path.clone()),
             Err(e) => report.errors.push((eval.path.clone(), e.to_string())),

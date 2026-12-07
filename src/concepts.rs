@@ -23,6 +23,8 @@ pub mod concept;
 pub mod daily;
 pub mod deploy;
 pub mod entity;
+pub mod http;
+pub mod webhook;
 
 pub use note::Note;
 pub use task::{Task, TaskVersion};
@@ -34,6 +36,7 @@ pub use skill::Skill;
 pub use prompt::Prompt;
 pub use bookmark::Bookmark;
 pub use daily::Daily;
+pub use webhook::{Webhook, WebhookVersion};
 
 fn notation<C: Descriptor<ConceptDescriptor>>() -> Json {
     serde_json::to_value(C::descriptor()).expect("a concept descriptor serializes")
@@ -48,6 +51,8 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
         ("run", notation::<Run>()),
         ("task-version", notation::<TaskVersion>()),
         ("runner-version", notation::<RunnerVersion>()),
+        ("webhook", notation::<Webhook>()),
+        ("webhook-version", notation::<WebhookVersion>()),
         ("feed", notation::<Feed>()),
         ("feed-item", notation::<FeedItem>()),
         ("skill", notation::<Skill>()),
@@ -62,7 +67,7 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
 /// and concept writes take JSON for them.
 // ponytail: a fixed list, so user concepts can't opt in; the upgrade is a
 // dreams.attribute/format fact on the attribute's identity, seeded from this.
-pub const JSON_TEXT: [&str; 2] = [crate::runner::COMMAND, crate::task::WHEN];
+pub const JSON_TEXT: [&str; 4] = [crate::runner::COMMAND, crate::task::WHEN, crate::webhook::HEADER, crate::webhook::BODY];
 
 /// Built-in attributes that belong to no concept, in formal notation.
 pub fn attributes() -> Vec<Json> {
@@ -91,8 +96,9 @@ mod tests {
         let task = builtin("task").unwrap();
         assert_eq!(task["with"]["runner"]["the"], "dreams.task/runner");
         assert_eq!(task["with"]["when"]["optional"], true);
-        assert!(task["with"]["prompt"].get("optional").is_none());
+        assert_eq!(task["with"]["prompt"]["optional"], true);
         assert_eq!(builtin("feed").unwrap()["with"]["item-selector"]["the"], "dreams.feed/item-selector");
+        assert_eq!(builtin("feed").unwrap()["with"]["url"]["the"], "dreams.http/url");
     }
 
     /// A relation is one attribute: every built-in that reads it reads it
@@ -141,6 +147,10 @@ mod tests {
             (crate::task::SOURCE, version::Source::the().to_string()),
             (crate::runner::COMMAND, runner::Command::the().to_string()),
             (crate::runner::TIMEOUT, runner::Timeout::the().to_string()),
+            (crate::webhook::URL, http::Url::the().to_string()),
+            (crate::webhook::METHOD, http::Method::the().to_string()),
+            (crate::webhook::HEADER, http::Header::the().to_string()),
+            (crate::webhook::BODY, http::Body::the().to_string()),
         ] {
             assert_eq!(constant, the);
         }

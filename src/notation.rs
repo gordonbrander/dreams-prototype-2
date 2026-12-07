@@ -123,17 +123,33 @@ pub struct Plan {
     pub reduce: Option<Map<String, Json>>,
 }
 
-/// Replace each `{"assert": {"concept": name}}` with the concept inline.
+/// Replace each `{"assert": {"concept": name}}` with the concept inline. A
+/// concept with a field on `dreams.entity/concept` names itself: that field
+/// is bound to `name`, so only entities shown as `name` match.
 fn expand_concepts(rule: &mut Map<String, Json>, concepts: &BTreeMap<String, Json>) {
     for key in ["when", "unless"] {
         if let Some(Json::Array(list)) = rule.get_mut(key) {
             for premise in list {
                 if let Some(name) = premise["assert"]["concept"].as_str().map(str::to_string) {
-                    premise["assert"] = concepts[&name].clone();
+                    let concept = concepts[&name].clone();
+                    if let Some(field) = self_named(&concept) {
+                        if !premise["where"].is_object() {
+                            premise["where"] = json!({});
+                        }
+                        if premise["where"].get(&field).is_none() {
+                            premise["where"][field.as_str()] = json!(name);
+                        }
+                    }
+                    premise["assert"] = concept;
                 }
             }
         }
     }
+}
+
+/// The field of `concept` on `dreams.entity/concept`, when it has one.
+pub fn self_named(concept: &Json) -> Option<String> {
+    concept["with"].as_object()?.iter().find(|(_, a)| a["the"] == crate::entity::CONCEPT).map(|(f, _)| f.clone())
 }
 
 /// Install a deductive rule (SPEC §5.4). Its head must be a full concept;

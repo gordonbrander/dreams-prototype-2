@@ -2,7 +2,7 @@
 
 use dialog_query::{Attribute, Concept, Entity};
 
-use crate::concepts::note;
+use crate::concepts::{http, note};
 
 /// The feed
 #[derive(Attribute, Clone, PartialEq)]
@@ -13,11 +13,6 @@ pub struct Feed(pub Entity);
 #[derive(Attribute, Clone, PartialEq)]
 #[domain("dreams.feed-item")]
 pub struct Key(pub String);
-
-/// Link
-#[derive(Attribute, Clone, PartialEq)]
-#[domain("dreams.feed-item")]
-pub struct Url(pub String);
 
 /// The feed's id for the item
 #[derive(Attribute, Clone, PartialEq)]
@@ -38,7 +33,7 @@ pub struct FeedItem {
     pub path: note::Path,
     pub feed: Feed,
     pub key: Key,
-    pub url: Option<Url>,
+    pub url: Option<http::Url>,
     pub guid: Option<Guid>,
     pub published: Option<Published>,
     pub title: Option<note::Title>,

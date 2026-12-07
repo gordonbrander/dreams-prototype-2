@@ -413,7 +413,7 @@ async fn a_subscription_rereads_only_when_a_write_touches_what_it_reads() {
     assert!(!v.poll(&mut sub).await.unwrap(), "nothing moved");
     v.write_unstamped(vec![dreams::vault::assert(
         &dialog_artifacts::Entity::new().unwrap(),
-        "dreams.feed/url",
+        "dreams.http/url",
         dialog_artifacts::Value::String("https://example.com".into()),
         dialog_artifacts::Pick::Last,
     )

@@ -1,20 +1,18 @@
-//! A bookmark: its attribute, and the Bookmark concept.
+//! A bookmark: the Bookmark concept.
 
-use dialog_query::{Attribute, Concept, Entity};
+use dialog_query::{Concept, Entity};
 
-use crate::concepts::note;
-
-/// The bookmarked page's URL, as the user gave it
-#[derive(Attribute, Clone, PartialEq)]
-#[domain("dreams.bookmark")]
-pub struct Url(pub String);
+use crate::concepts::{entity, http, note};
 
 /// A saved web page: one note per page, with the page's title, a summary and the user's notes as content, and tags.
 #[derive(Concept, Clone, Debug)]
 pub struct Bookmark {
     pub this: Entity,
     pub path: note::Path,
-    pub url: Url,
+    /// Always `bookmark` (see `concept::SELF_NAMED`)
+    pub concept: entity::Concept,
+    /// The page's URL, as the user gave it
+    pub url: http::Url,
     pub title: Option<note::Title>,
     pub content: Option<note::Content>,
     pub tag: Option<note::Tag>,

@@ -201,12 +201,15 @@ The other built-ins, as attribute lists (all `last:` unless noted):
 The Task concept also requires `dreams.note/path`, and so does the Runner concept: a task or runner is a note. That keeps their versions (§10.3), which have the same relations but no path, out of `{"concept": "task"}`.
 
 - **Runner:** `dreams.runner/command` (an ordered argv, §7.3), `dreams.runner/timeout` (`text:`)
-- **Version:** `dreams.version/source` (`entity:`), the task or runner that a version freezes (§10.3).
+- **Webhook:** `dreams.http/url`, and optional `dreams.http/method` (default `POST`), `dreams.http/header` (a JSON object of strings), `dreams.http/body` (a JSON template) and `dreams.runner/timeout` (default `30s`). A task may name one as its runner (§10.1).
+- **Version:** `dreams.version/source` (`entity:`), the task, runner or webhook that a version freezes (§10.3).
 - **Run:** `dreams.run/task` (`entity:`), `dreams.run/version` (`entity:`, the task version that ran, §10.3), `dreams.run/peer` (`text:`, device DID), `dreams.run/started` and `dreams.run/finished` (`natural:`), `dreams.run/exit-code` (`integer:`, optional), `dreams.run/error` (`text:`, optional). The agent's last message goes in `content`.
-- **Feed:** `dreams.feed/url`, `dreams.feed/instructions` (optional), and html2feed options, each optional: `dreams.feed/include` and `exclude` (`all:` globs), `item-selector`, `link-selector`, `title-selector`, `date-selector`, `summary-selector` (CSS), `limit` (`natural:`), `force-scrape` (`boolean:`)
-- **Feed item:** `dreams.feed-item/feed` (`entity:`), `dreams.feed-item/key`, `url`, `guid`, `published` (each optional except `feed` and `key`)
+- **Feed:** `dreams.http/url`, `dreams.feed/instructions` (optional), `dreams.http/etag` and `dreams.http/last-modified` (optional, the last response's validators), and html2feed options, each optional: `dreams.feed/include` and `exclude` (`all:` globs), `item-selector`, `link-selector`, `title-selector`, `date-selector`, `summary-selector` (CSS), `limit` (`natural:`), `force-scrape` (`boolean:`)
+- **Feed item:** `dreams.feed-item/feed` (`entity:`), `dreams.feed-item/key`, `dreams.http/url`, `dreams.feed-item/guid`, `dreams.feed-item/published` (each optional except `feed` and `key`)
 - **Skill / Prompt:** `dreams.skill/name` or `dreams.prompt/name`, `dreams.skill/description` or `dreams.prompt/description`. The body is `content`.
-- **Bookmark:** `dreams.bookmark/url`.
+- **Bookmark:** `dreams.http/url`.
+
+**Attributes say what they mean; concepts gather them.** A URL is `dreams.http/url` whether a feed, a bookmark, an item or a webhook holds it. Feed and Bookmark would then match each other's entities, so each also has a field on `dreams.entity/concept` (§5.3) and **names itself**: a concept with such a field matches only entities shown as it. A query's `{"assert": {"concept": "bookmark"}}` binds that field to `bookmark`, `feed pull` binds it to `feed`, and a document carries it as `_concept`, never as a field. Writing a feed through another concept moves its default view, and it stops being pulled. Seeding moves the old `dreams.feed/url`, `dreams.feed/etag`, `dreams.feed/last-modified`, `dreams.feed-item/url` and `dreams.bookmark/url` facts to these relations.
 - **Daily:** `dreams.daily/date` (derived from the path by a seeded rule, §5.4, never written) and `dreams.daily/intention` (optional). A daily note is a note whose path is a date.
 - **Concept:** `dreams.concept/name` (`all:`) and `dreams.concept/source`: the registry (§5.2).
 
@@ -482,6 +485,14 @@ Runners carry over unchanged in behavior:
 
 The seeded runners are `claude`, `codex`, `pi` and `feeds`.
 
+**Webhooks.** A task's `runner` may link a webhook instead (§5.1). A run makes one HTTP request per row its `when` query gained, or one request for a task without `when`. Nothing runs an agent.
+- **Placeholders.** `{name}` in the body's strings is filled from the row's columns (the query's `find`), then `{task}`, `{run}` and `{prompt}`. It is filled after the body is parsed, so row text can't change the body's shape.
+- **Secrets.** `$NAME` in the URL and header values comes from the env file the daemon was given (`daemon --env <file>`, `daemon install --env <file>`), then the process environment. Content, receipts and the deploy prompt show the name, never the value. The body is never expanded, and agents never see the env file.
+- **Receipts.** One line per request, `METHOD <url as written> → status`, then the response. A network error or a non-2xx status fails the run, and it stops at the first one.
+- **Why built in.** Agents run `dreams` outside their sandbox, so a `dreams post` command would let an agent send vault data anywhere. A webhook runs only from a deployed task.
+
+`prompt` is optional: webhooks and the feeds runner read none.
+
 ### 10.2 Triggers are queries
 
 | Spike | Here |
@@ -518,6 +529,7 @@ A task note syncs, but it runs only where it is deployed. What runs is not the n
 |---|---|---|
 | Task version | vault | The task's `dreams.task/{every, prompt, when, cwd}`, and `dreams.task/runner` linking the **runner version**; `dreams.version/source` linking the task |
 | Runner version | vault | The runner's `dreams.runner/{command, timeout}`; `dreams.version/source` linking the runner |
+| Webhook version | vault | The webhook's `dreams.http/{url, method, header, body}` and timeout; `dreams.version/source` linking the webhook. The task version links it in place of a runner version, so its id covers where the request goes |
 
 - **Same relations, no path.** A version *is* a task (or a runner): it has the same relations with the same meanings, so the same code reads it. It has no `dreams.note/path`, so it is not a note: no search, no `note put`, no `task list`, and the Task concept (§5.1) does not match it.
 - **The task version covers the runner.** It links the runner version, so its id covers the runner's command too.
@@ -564,6 +576,7 @@ dreams marks protected entities with `dreams.note/protected = true`. A version i
 - **Leases.** Before the agent starts, the scheduler takes a lease in the local repo: the runner's timeout plus one minute. One commit to each repository finishes a run: the receipt goes to the vault, and the cursor moves and the lease is released in the local repo. They are two commits because they are two repositories.
 - **Leases are a compare-and-swap.** The lease commit is tried once on the head the scheduler read; if another process moved the local head, it reads and decides again.
 - **Crash recovery.** If dreams crashes between the two commits, the next tick finds the receipt that `pending` names and records the run without re-running.
+- **Failures keep their rows.** A run that fails (an error, a non-zero exit, a timeout, a non-2xx response) leaves the `when` rows unseen, so the next due run is sent them again; `every` spaces the retries. Rows are state, not a queue: a retry is sent the difference between the rows seen and the rows now, so it can't pile up. Volume is limited where items arrive (a feed's `limit`). The `MAX_ATTEMPTS`th failure in a row (3) gives up: its rows are spent, and its receipt is tagged `dead-letter` and lists them under "Not delivered". `dreams.deploy/failures` counts the failures.
 - **The daemon.** `dreams daemon` ticks every `--interval`, and also wakes when the vault's head moves. `daemon install` writes a launchd or systemd unit, as in the spike.
 
 ---

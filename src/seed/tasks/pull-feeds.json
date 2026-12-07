@@ -2,6 +2,5 @@
   "_concept": "task",
   "title": "Pull feeds",
   "runner": "dreams:///runners/feeds.json",
-  "every": "12h",
-  "prompt": "Pull every feed. This runner does not read the prompt."
+  "every": "12h"
 }

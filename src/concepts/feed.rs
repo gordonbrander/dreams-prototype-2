@@ -2,12 +2,7 @@
 
 use dialog_query::{Attribute, Concept, Entity};
 
-use crate::concepts::note;
-
-/// The address
-#[derive(Attribute, Clone, PartialEq)]
-#[domain("dreams.feed")]
-pub struct Url(pub String);
+use crate::concepts::{entity, http, note};
 
 /// Keep only item URLs matching these globs
 #[derive(Attribute, Clone, PartialEq)]
@@ -61,16 +56,6 @@ pub struct ForceScrape(pub bool);
 #[domain("dreams.feed")]
 pub struct Instructions(pub String);
 
-/// The ETag at the last pull, sent back so an unchanged feed is skipped
-#[derive(Attribute, Clone, PartialEq)]
-#[domain("dreams.feed")]
-pub struct Etag(pub String);
-
-/// The Last-Modified at the last pull, sent back so an unchanged feed is skipped
-#[derive(Attribute, Clone, PartialEq)]
-#[domain("dreams.feed")]
-pub struct LastModified(pub String);
-
 /// Pulls in a row that failed
 #[derive(Attribute, Clone, PartialEq)]
 #[domain("dreams.feed")]
@@ -86,9 +71,11 @@ pub struct RetryAfter(pub u64);
 pub struct Feed {
     pub this: Entity,
     pub path: note::Path,
+    /// Always `feed`: a feed is an entity shown as one (see `concept::SELF_NAMED`)
+    pub concept: entity::Concept,
     pub title: Option<note::Title>,
     pub tag: Option<note::Tag>,
-    pub url: Url,
+    pub url: http::Url,
     pub include: Option<Include>,
     pub exclude: Option<Exclude>,
     pub item_selector: Option<ItemSelector>,
@@ -99,8 +86,8 @@ pub struct Feed {
     pub limit: Option<Limit>,
     pub force_scrape: Option<ForceScrape>,
     pub instructions: Option<Instructions>,
-    pub etag: Option<Etag>,
-    pub last_modified: Option<LastModified>,
+    pub etag: Option<http::Etag>,
+    pub last_modified: Option<http::LastModified>,
     pub failures: Option<Failures>,
     pub retry_after: Option<RetryAfter>,
 }

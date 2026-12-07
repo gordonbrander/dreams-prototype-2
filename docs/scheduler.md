@@ -10,7 +10,7 @@ Only **tasks**. A task is a member of the `Task` concept (`concepts::Task` in `s
 
 The concept requires a path, so a deploy's frozen versions, which carry the same `dreams.task/*` facts but have no path, aren't tasks. They're members of their own concept, `TaskVersion`. The path's location doesn't matter: `tasks/*.json` is a convention, and receipts go under `runs/<path without extension>/`.
 
-A task's runner is the note its `dreams.task/runner` points to, wherever that note lives, provided it's a member of the `Runner` concept. `runners/*.json` is a convention too.
+A task's runner is the note its `dreams.task/runner` points to, wherever that note lives, provided it's a member of the `Runner` concept or the `Webhook` concept. `runners/*.json` and `webhooks/*.json` are conventions too. A webhook makes HTTP requests in place of spawning a command: see [webhooks.md](webhooks.md).
 
 Feeds aren't scheduled individually: one task pulls all of them.
 
@@ -21,9 +21,9 @@ The concepts define the shape. Rust checks only the value formats that a type ca
 | Field | Concept | Also checked in Rust |
 |---|---|---|
 | `path` (`dreams.note/path`) | required, text | |
-| `runner` (`dreams.task/runner`) | required, entity | The note must be a `Runner`, or the task shows an error. |
+| `runner` (`dreams.task/runner`) | required, entity | The note must be a `Runner` or a `Webhook`, or the task shows an error. |
 | `every` (`dreams.task/every`) | required, text | A duration: `30s`, `15m`, `2h`, `1d`, `1w`. Zero is an error. |
-| `prompt` (`dreams.task/prompt`) | required, text | |
+| `prompt` (`dreams.task/prompt`) | optional, text | Webhooks and the feeds runner read none. |
 | `when`, `cwd` | optional, text | A `when` that fails as a query is an error when it's evaluated. |
 | `command` (on the runner) | required, text | A non-empty JSON array of strings. |
 | `timeout` (on the runner) | optional, text | A duration. It defaults to `10m`. |
@@ -32,7 +32,7 @@ The concepts define the shape. Rust checks only the value formats that a type ca
 
 | Seeded task | Runner | Runs | What it does |
 |---|---|---|---|
-| `tasks/pull-feeds.json` | `runners/feeds.json` runs `{exe} --json feed pull` | every 12h | Pulls every feed. Not an agent, and it ignores the prompt. |
+| `tasks/pull-feeds.json` | `runners/feeds.json` runs `{exe} --json feed pull` | every 12h | Pulls every feed. Not an agent, so it has no prompt. |
 | `tasks/brief.json` | `runners/claude.json` runs `claude -p …` with dreams over MCP | every 1d | Writes the daily brief into today's daily note. |
 
 The other seeded runners are `runners/codex.json` and `runners/pi.json`. Any task you or an agent writes is scheduled the same way.

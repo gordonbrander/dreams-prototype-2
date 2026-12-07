@@ -3,7 +3,7 @@
 use dialog_artifacts::Value;
 use dialog_query::{Attribute, Concept, Entity};
 
-use crate::concepts::{note, version, RunnerVersion};
+use crate::concepts::{note, version};
 use std::path::Path as FsPath;
 
 use crate::error::Result;
@@ -19,7 +19,7 @@ pub struct Runner(pub Entity);
 #[domain("dreams.task")]
 pub struct Every(pub String);
 
-/// What the agent is asked to do
+/// What the agent is asked to do. Optional: a webhook or the feeds runner reads none
 #[derive(Attribute, Clone, PartialEq)]
 #[domain("dreams.task")]
 pub struct Prompt(pub String);
@@ -42,7 +42,7 @@ pub struct Task {
     pub title: Option<note::Title>,
     pub runner: Runner,
     pub every: Every,
-    pub prompt: Prompt,
+    pub prompt: Option<Prompt>,
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
 }
@@ -54,19 +54,20 @@ pub struct TaskVersion {
     pub source: version::Source,
     pub runner: Runner,
     pub every: Every,
-    pub prompt: Prompt,
+    pub prompt: Option<Prompt>,
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
 }
 
 /// A version freezes a task with its runner's version: its id is the hash
-/// of its facts, so it covers the runner's command too.
+/// of its facts, so it covers the runner's command, or the webhook's
+/// request, too. `runner` is that version's id.
 impl TaskVersion {
-    pub fn of(task: &Task, runner: &RunnerVersion) -> TaskVersion {
+    pub fn of(task: &Task, runner: &Entity) -> TaskVersion {
         let mut v = TaskVersion {
             this: task.this.clone(),
             source: version::Source(task.this.clone()),
-            runner: Runner(runner.this.clone()),
+            runner: Runner(runner.clone()),
             every: task.every.clone(),
             prompt: task.prompt.clone(),
             when: task.when.clone(),
@@ -82,8 +83,8 @@ impl TaskVersion {
             version::fact(version::Source::the(), Value::Entity(self.source.0.clone())),
             version::fact(Runner::the(), Value::Entity(self.runner.0.clone())),
             version::fact(Every::the(), text(&self.every.0)),
-            version::fact(Prompt::the(), text(&self.prompt.0)),
         ];
+        facts.extend(self.prompt.as_ref().map(|p| version::fact(Prompt::the(), text(&p.0))));
         facts.extend(self.when.as_ref().map(|w| version::fact(When::the(), text(&w.0))));
         facts.extend(self.cwd.as_ref().map(|c| version::fact(Cwd::the(), text(&c.0))));
         facts
@@ -116,6 +117,7 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::concepts::RunnerVersion;
     use crate::concepts::runner::{Command, Runner as RunnerConcept, Timeout};
     use dialog_repository::schema::EntityExt as _;
 
@@ -136,19 +138,19 @@ mod tests {
             title: Some(note::Title("T".into())),
             runner: Runner(runner.this.clone()),
             every: Every("1h".into()),
-            prompt: Prompt("go".into()),
+            prompt: Some(Prompt("go".into())),
             when: Some(When("{}".into())),
             cwd: Some(Cwd("w".into())),
         };
-        let v = TaskVersion::of(&task, &RunnerVersion::of(&runner));
+        let v = TaskVersion::of(&task, &RunnerVersion::of(&runner).this);
         assert_eq!(v.this.to_string(), "did:key:z6MkA6hRjaaJsVQbXcFEduEmonRyfZCLCs4kQrS1jf1nuHzy");
         assert!(v.intact());
 
         (task.when, task.cwd, runner.timeout) = (None, None, None);
-        let v = TaskVersion::of(&task, &RunnerVersion::of(&runner));
+        let v = TaskVersion::of(&task, &RunnerVersion::of(&runner).this);
         assert_eq!(v.this.to_string(), "did:key:z6Mk8NPRuVMCGngQdENjuW4dTUKKFdLtDMwuaDyWpvpfVoWc");
 
-        let altered = TaskVersion { prompt: Prompt("stop".into()), ..v };
+        let altered = TaskVersion { prompt: Some(Prompt("stop".into())), ..v };
         assert!(!altered.intact());
     }
 }

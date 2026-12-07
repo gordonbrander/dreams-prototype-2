@@ -239,7 +239,8 @@ async fn import_typed(
     let mut put = concept::Put { path: Some(path.into()), entity: Some(entity.to_string()), ..Default::default() };
     for (key, attribute) in concept["with"].as_object().into_iter().flatten() {
         let the = attribute["the"].as_str().unwrap_or_default();
-        if the == note::PATH || entity::is_managed(the) {
+        // `_concept` carries a self-named concept's own field.
+        if the == note::PATH || the == entity::CONCEPT || entity::is_managed(the) {
             continue;
         }
         // The document is the whole lens: a field it leaves out is cleared.
@@ -451,7 +452,7 @@ pub async fn document(vault: &Vault, e: &Entity, concept: Option<&str>) -> Resul
         }
         let a = &with[&field];
         let the = a["the"].as_str().unwrap_or_default();
-        if the.is_empty() || the == note::PATH || entity::is_managed(the) || stored.values(the).is_empty() {
+        if the.is_empty() || the == note::PATH || the == entity::CONCEPT || entity::is_managed(the) || stored.values(the).is_empty() {
             continue;
         }
         let v = if value::kind(a["as"].as_str().unwrap_or_default()) == "entity:" {

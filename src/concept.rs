@@ -210,6 +210,9 @@ pub async fn put(vault: &Vault, name: &str, put: Put, trusted: bool) -> Result<E
         if the == crate::note::PATH {
             return Err(Error::invalid("give the path as `path`, not as a field"));
         }
+        if the == entity::CONCEPT {
+            return Err(Error::invalid(format!("{field} is set by writing through a concept; leave it out")));
+        }
         let as_type = attribute["as"].as_str();
         let pick = pick_of(attribute);
         // A JSON-text attribute takes the JSON itself, stored as its text.
@@ -313,8 +316,14 @@ pub async fn read(vault: &Vault, name: &str, this: &Entity) -> Result<Option<Map
     let mut terms = Parameters::new();
     terms.insert("this".into(), Term::<Any>::Constant(Value::Entity(this.clone())));
     let fields: Vec<String> = concept["with"].as_object().map(|w| w.keys().cloned().collect()).unwrap_or_default();
+    // A self-named concept reads only entities shown as it.
+    let own = crate::notation::self_named(&concept);
     for f in &fields {
-        terms.insert(f.clone(), Term::var(f.as_str()));
+        let term = match &own {
+            Some(o) if o == f => Term::<Any>::Constant(Value::String(canonical(name).into())),
+            _ => Term::var(f.as_str()),
+        };
+        terms.insert(f.clone(), term);
     }
     let rows = vault.select(ConceptQuery { predicate: parsed, terms }, None).await?;
     if rows.is_empty() {
@@ -335,7 +344,7 @@ pub async fn read(vault: &Vault, name: &str, this: &Entity) -> Result<Option<Map
     let mut out = Map::new();
     out.insert("_entity".into(), json!(this.to_string()));
     out.insert("_concept".into(), json!(canonical(name)));
-    for (f, vs) in values {
+    for (f, vs) in values.into_iter().filter(|(f, _)| own.as_deref() != Some(*f)) {
         let many = concept["with"][f]["pick"] == "all:";
         out.insert(f.into(), if many { Json::Array(vs) } else { vs.into_iter().next().unwrap_or(Json::Null) });
     }

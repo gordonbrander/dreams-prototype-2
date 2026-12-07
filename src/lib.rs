@@ -28,3 +28,4 @@ pub mod slug;
 pub mod text;
 pub mod value;
 pub mod vault;
+pub mod webhook;

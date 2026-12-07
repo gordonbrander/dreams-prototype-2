@@ -62,6 +62,7 @@ pub async fn seed(vault: &Vault) -> Result<Vec<FileResult>> {
     }
     install_rules(vault).await?;
     crate::concept::migrate_schema_notes(vault).await?;
+    crate::feed::migrate_http(vault).await?;
     Ok(results)
 }
 

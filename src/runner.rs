@@ -64,6 +64,13 @@ pub fn parse_duration(text: &str) -> Result<u64> {
     Ok(n * mult)
 }
 
+/// The pairs in a dotenv file, read without touching our own environment.
+/// For webhooks only: agents never get these.
+pub fn env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let bad = |e| Error::invalid(format!("env file {}: {e}", path.display()));
+    dotenvy::from_path_iter(path).map_err(bad)?.map(|r| r.map_err(bad)).collect()
+}
+
 /// The folder an agent runs in: `cwd`, or `workspace`. A leading `~/` is
 /// the home folder; a relative path is relative to the vault folder.
 pub fn work_dir(vault: &Path, cwd: Option<&str>) -> PathBuf {
@@ -293,6 +300,20 @@ mod tests {
         assert!(get("PATH").starts_with("/bin"));
         let cfg: serde_json::Value = serde_json::from_str(&ctx().mcp_config()).unwrap();
         assert_eq!(cfg["mcpServers"]["dreams"]["args"][3], "did:key:zT");
+    }
+
+    #[test]
+    fn env_files_take_comments_export_and_quotes() {
+        let dir = std::env::temp_dir().join(format!("dreams-env-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".env");
+        std::fs::write(&file, "# secrets\n\nA=1\nexport B=\"x=y\"\nC='z'\n").unwrap();
+        let pairs = env_file(&file).unwrap();
+        assert_eq!(pairs, [("A".into(), "1".into()), ("B".into(), "x=y".into()), ("C".into(), "z".into())]);
+        std::fs::write(&file, "not a pair\n").unwrap();
+        assert!(env_file(&file).unwrap_err().to_string().contains(".env"));
+        assert!(ctx().env().iter().all(|(k, _)| k != "A"), "agents never get the env file");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

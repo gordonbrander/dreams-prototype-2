@@ -47,14 +47,14 @@ Write each with `put` and its concept. Call `get_concept` to see its fields.
 
 ## Set up a scheduled task
 
-A task wakes an agent on a schedule, with a prompt. A task note is a template. It runs on this vault only after the user deploys it.
+A task wakes an agent on a schedule, with a prompt, or sends a webhook (see "Send to a webhook"). A task note is a template. It runs on this vault only after the user deploys it.
 
 1. Call `list_tasks`. It shows each task, its state on this vault, and whether a scheduler runs. If a task that does the same work exists, change it. Do not make a second one.
 2. Choose a runner. Call `search` with no `q` and `prefix` set to `runners/`. Use `runners/claude.json` if the user did not ask for a different agent. Write a new runner only when no runner fits (see "Write a runner").
 3. Write the task with `put`, `concept` set to `task`, and these `fields`:
    - `runner`: the path of the runner, for example `runners/claude.json`.
    - `every`: the interval, a number and one of `s`, `m`, `h`, `d`, `w`. For example `15m` or `1d`.
-   - `prompt`: the text the agent gets. See step 4.
+   - `prompt`: the text the agent gets. See step 4. A task whose runner is a webhook needs none.
    - `when` (optional): a query, as a JSON object (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
    - `cwd` (optional): the folder the agent runs in. A relative path is relative to the vault's folder. The default is `workspace`. Do not set it to the home folder unless the user asks.
    - `title`: a short name for the user.
@@ -73,6 +73,22 @@ After the task is set up:
 - Each receipt links the version that ran in its `version` field. Read it with `get` to see exactly what ran.
 - To stop a task on this vault, call `disable_task`. To start it again, call `deploy_task`.
 - To remove a task, call `delete`. Its receipts stay.
+- A run that fails is sent the same changed rows again at its next run. After three failures in a row it gives up: that receipt has the tag `dead-letter` and lists the rows under "Not delivered". Call `search` with no `q` and `tag` set to `dead-letter` to find them.
+
+## Send to a webhook
+
+A webhook sends an HTTP request in place of an agent, for example a notification. Use it when the user wants to be told about something: write the alert as a note, and let a task send it. Use `put` with the path `webhooks/<name>.json`, `concept` set to `webhook`, and these fields:
+- `url`: the address. Write secrets as `$NAME`, for example `$SLACK_URL`. Never write a secret value in the vault.
+- `body` (optional): a JSON object. `{name}` in its strings is replaced with the row's column `name` (a variable in the `when` query's `find`), and `{task}`, `{run}` and `{prompt}`.
+- `method` (optional): the default is `POST`. `header` (optional): a JSON object, for example `{"Authorization": "Bearer $TOKEN"}`. `timeout` (optional): the default is `30s`.
+
+Bodies for common services:
+- ntfy: `url` `https://ntfy.sh` (JSON goes to the server's root, not the topic's URL), `body` `{"topic": "<topic>", "title": "{title}", "message": "{path}"}`, and, for a topic with access control, `header` `{"Authorization": "Bearer $NTFY_TOKEN"}`. The topic name is in the vault, so anyone who reads the vault can read an open topic.
+- Slack: `url` `$SLACK_URL` (an incoming webhook) and `body` `{"text": "*{title}*\n{path}"}`.
+- Discord: `url` `$DISCORD_URL` and `body` `{"content": "**{title}**\n{path}"}`.
+- Telegram: `url` `https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage` and `body` `{"chat_id": "<id>", "text": "{title}"}`.
+
+Then write a task with `runner` set to the webhook's path, `every`, and a `when` query whose `find` names the columns the body uses. Each new row sends one request. `$NAME` values come from an env file that only the user sets: tell the user to add the line `NAME=value` to a file, for example `~/.dreams.env`, and to run `dreams daemon install --env ~/.dreams.env` in a terminal. Then call `deploy_task`: the user sees the request with the names, not the values.
 
 ## Write a runner
 
