@@ -435,7 +435,21 @@ impl Vault {
             terms.insert(name.into(), Term::var(name));
         }
         let query = ConceptQuery { predicate: concept.clone(), terms };
-        let batch: Changes = pending.iter().map(copy).collect();
+        // An overlay only adds and tombstones: a one-value assert succeeds
+        // the stored value at commit, so retract that here to see the result.
+        let mut overlay: Vec<Instruction> = pending.iter().map(copy).collect();
+        for change in pending {
+            if let Instruction::Assert(a, pick) = change
+                && *pick != Pick::All
+            {
+                for old in self.values(&a.of, &a.the.to_string()).await? {
+                    if old != a.is {
+                        overlay.push(Instruction::Retract(Artifact { the: a.the.clone(), of: a.of.clone(), is: old, cause: None }));
+                    }
+                }
+            }
+        }
+        let batch: Changes = overlay.into_iter().collect();
         let rows = self.vault.query().with(batch).select(query).perform(&self.env).try_vec().await;
         Ok(!rows.map_err(|e| Error::query(e, None))?.is_empty())
     }

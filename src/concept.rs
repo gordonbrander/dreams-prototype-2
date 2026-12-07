@@ -322,13 +322,8 @@ pub async fn read(vault: &Vault, name: &str, this: &Entity) -> Result<Option<Map
 /// is a concept is defined under its file's stem, then deleted.
 pub async fn migrate_schema_notes(vault: &Vault) -> Result<Vec<String>> {
     let mut moved = Vec::new();
-    let paths = vault
-        .claims(
-            dialog_artifacts::ArtifactSelector::new()
-                .the(vault::relation(crate::note::PATH)?)
-                .is_starting_with("schemas/"),
-        )
-        .await?;
+    // ponytail: scans every path once per seeding; is_starting_with("schemas/") found none here.
+    let paths = vault.claims(dialog_artifacts::ArtifactSelector::new().the(vault::relation(crate::note::PATH)?)).await?;
     for a in paths {
         let Some(path) = value::text(&a.is).map(str::to_string) else { continue };
         let name = canonical(&path).to_string();
