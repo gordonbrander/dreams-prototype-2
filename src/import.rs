@@ -380,12 +380,8 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
                 if domain == concepts::NOTE {
                     continue;
                 }
-                let mut items = Vec::new();
-                for v in values {
-                    items.push(Box::pin(inline(vault, value::to_json(v), depth + 1)).await?);
-                }
-                let one = items.len() == 1 && !items[0].is_array();
-                obj.insert(key.to_string(), if one { items.remove(0) } else { order(items) });
+                let values = Json::Array(values.iter().map(value::to_json).collect());
+                obj.insert(key.to_string(), Box::pin(inline(vault, values, depth + 1)).await?);
             }
             // A list item stays a list, even of one; the list it lands in sorts it.
             if obj.contains_key(INDEX) { Json::Array(vec![Json::Object(obj)]) } else { Json::Object(obj) }
@@ -394,6 +390,11 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
             let mut out = Vec::new();
             for v in items {
                 out.push(Box::pin(inline(vault, v, depth + 1)).await?);
+            }
+            // A lone nested object: one child, not a list of them (a list item
+            // comes back wrapped, with its index), so it re-imports as itself.
+            if out.len() == 1 && out[0].is_object() {
+                return Ok(out.remove(0));
             }
             order(out)
         }
@@ -413,7 +414,8 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
 fn order(items: Vec<Json>) -> Json {
     let mut flat: Vec<Json> = items.into_iter().flat_map(|i| if i.is_array() { as_list(&i) } else { vec![i] }).collect();
     if flat.iter().all(|i| i.get(INDEX).is_some()) {
-        flat.sort_by_key(|i| i[INDEX].as_u64());
+        // Raw facts read as lists, so a child's index is `[n]`.
+        flat.sort_by_key(|i| as_list(&i[INDEX]).first().and_then(Json::as_u64));
         for i in &mut flat {
             i.as_object_mut().expect("an object").remove(INDEX);
         }

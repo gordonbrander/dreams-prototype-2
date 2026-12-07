@@ -387,9 +387,9 @@ async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back(
     let out = s.0.join("out");
     export(&v, &out).await.unwrap();
     let exported: Json = serde_json::from_str(&std::fs::read_to_string(out.join("recipes/pad-thai.json")).unwrap()).unwrap();
-    assert_eq!(exported["me.recipe"]["steps"], json!([{"text": "soak noodles", "minutes": 30}, {"text": "fry"}]));
-    assert_eq!(exported["me.recipe"]["single"], json!([{"text": "only one"}]));
-    assert_eq!(exported["me.recipe"]["source"]["author"], json!({"name": "David"}));
+    assert_eq!(exported["me.recipe"]["steps"], json!([{"text": ["soak noodles"], "minutes": [30]}, {"text": ["fry"]}]));
+    assert_eq!(exported["me.recipe"]["single"], json!([{"text": ["only one"]}]), "a list of one stays a list");
+    assert_eq!(exported["me.recipe"]["source"]["author"], json!({"name": ["David"]}), "a lone nested object stays an object");
 
     let s2 = Sandbox::new();
     let v2 = Vault::open(&s2.0).await.unwrap();

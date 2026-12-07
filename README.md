@@ -41,16 +41,21 @@ The vault is the folder `~/.dreams`. Pass `--vault DIR` or set `DREAMS_VAULT` to
 ```
 ---
 dreams.note:
-  by: did:key:z6MksY6f…
-  created: 1792316677225
+  by:
+  - did:key:z6MksY6f…
+  created:
+  - 1792316677225
   dangling:
   - notes/caffeine.md
-  path: notes/sleep.md
+  path:
+  - notes/sleep.md
   tag:
   - habits
   - health
-  title: Sleep
-  updated: 1792316677226
+  title:
+  - Sleep
+  updated:
+  - 1792316677226
 entity: did:key:z6Mk6zmj…
 ---
 Naps after 3pm hurt my sleep. See [[notes/caffeine.md]].

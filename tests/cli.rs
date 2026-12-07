@@ -46,7 +46,7 @@ fn a_note_round_trips_through_put_get_search_and_query() {
     assert!(s.ok(&["init"], "").contains("ok       skills/dialog.md"));
     s.ok(&["note", "put", "notes/a.md"], "---\ntitle: Alpha\ntags: [x]\n---\nhello [[notes/b.md]]\n");
     let md = s.ok(&["note", "get", "notes/a.md"], "");
-    assert!(md.contains("title: Alpha") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
+    assert!(md.contains("title:\n  - Alpha") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
 
     // What `get` prints, `put` takes back: the same facts, no new ones.
     s.ok(&["note", "put", "notes/a.md"], &md);
@@ -93,11 +93,11 @@ fn import_export_and_mcp_json() {
     assert_eq!(report["errors"], 0);
     assert_eq!(report["results"].as_array().unwrap().len(), 1);
     let note = s.json(&["note", "get", "notes/x.md"], "");
-    assert_eq!(note["dreams.json"]["mood"], "calm", "untyped keys go to dreams.json");
+    assert_eq!(note["dreams.json"]["mood"], serde_json::json!(["calm"]), "untyped keys go to dreams.json, as the list of their facts");
 
     let out = s.dir.with_extension("out");
     s.ok(&["export", out.to_str().unwrap()], "");
-    assert!(std::fs::read_to_string(out.join("notes/x.md")).unwrap().contains("mood: calm"));
+    assert!(std::fs::read_to_string(out.join("notes/x.md")).unwrap().contains("mood:\n  - calm"));
     assert!(out.join("skills/dialog.md").exists());
 
     let entry = s.json(&["mcp-json"], "");

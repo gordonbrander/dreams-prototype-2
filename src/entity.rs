@@ -58,7 +58,8 @@ impl Facts {
         self.first(PROTECTED) == Some(&Value::Boolean(true)) || self.facts.contains_key(crate::task::SOURCE)
     }
 
-    /// Facts grouped by domain, with `content` apart.
+    /// Facts grouped by domain, each relation a list of its values, with
+    /// `content` apart as the Markdown body.
     pub fn to_json(&self) -> Map<String, Json> {
         let mut out = Map::new();
         out.insert("entity".into(), json!(self.entity.to_string()));
@@ -69,9 +70,9 @@ impl Facts {
                 continue;
             }
             let (domain, name) = the.split_once('/').unwrap_or(("", the));
-            // Stored claims don't know the attribute they are read as: several
-            // values are a list, whether many-valued or a conflict.
-            let v = if values.len() > 1 { Json::Array(values.iter().map(to_json).collect()) } else { to_json(&values[0]) };
+            // A relation is the set of its facts, and stored claims don't know
+            // the attribute they are read as: always a list.
+            let v = Json::Array(values.iter().map(to_json).collect());
             out.entry(domain).or_insert_with(|| json!({}))[name] = v;
         }
         if let Some(c) = content {

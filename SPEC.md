@@ -335,7 +335,7 @@ Dialog has a native answer to ordering: position names, a fractional index in th
 
 ### 7.4 Round-trip
 
-`dreams export <dir>` writes each note back to `<path>`, using the format its extension implies. Unmapped domains come back as nested keys, and child entities come back as the nested objects and ordered lists they were imported from, so a re-import derives the same ids.
+`dreams export <dir>` writes each note back to `<path>`, using the format its extension implies. Unmapped domains come back as nested keys, and child entities come back as the nested objects and ordered lists they were imported from, so a re-import derives the same ids. Each relation is written as the list of its values, as `get` shows it.
 
 The original JSON bytes are not kept, so import followed by export is faithful to the facts, not to the bytes. That is deliberate: keeping a `record:` copy would be a second source of truth, and `record:` is not yet supported end to end in Dialog.
 
@@ -358,7 +358,7 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 | `get_concept` | `name` | The concept in formal notation: `description`, and `with`, its fields. |
 | `query` | `rule` (formal notation, JSON or YAML), optional `cursor` | Rows as JSON objects keyed by the `find` names. Read-only, with a 5 s timeout. |
 | `search` | `q`, optional `tag`, `prefix`, `cursor` | Tantivy hits: entity, path, title, snippet, score (§9). |
-| `get` | `path`, `dreams://` URI, or entity; optional `concept` | The stored facts, grouped by domain. With `concept`, the entity as that concept: fields by name, derived values included; an error if it isn't one. |
+| `get` | `path`, `dreams://` URI, or entity; optional `concept` | The stored facts, grouped by domain, each relation the list of its values (stored claims don't know which attribute reads them, so no pick decides one or many); `content` apart, as the body. With `concept`, the entity as that concept: fields by name, derived values included; an error if it isn't one. |
 | `put` | `concept`; `path` or `entity`; `fields` (by name); optional `expect_updated` | Writes through the concept (§5.3). Updates `updated`, `by` and links. Returns the stored facts. |
 | `delete` | `path` or entity | Retracts every fact of the entity (§3.5). A feed item keeps its feed and key, so a later pull doesn't bring it back. |
 | `transact` | `assert`: `[{the, of, is, as?, pick?}]`, `retract`: `[{the, of, is, as?}]` | Raw facts in one commit. Refused for `dialog.*`, `dreams.deploy/*`, attributes dreams maintains, and protected entities (§10.5). |
