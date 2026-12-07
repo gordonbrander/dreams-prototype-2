@@ -310,7 +310,7 @@ Dialog's `Importer` trait is only `Stream<Item = Result<Artifact, _>>`. The JSON
 
 ### 7.2 Mapping
 
-A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: a value takes the type JSON gives it, and a string that is an entity URI is an entity, as in Dialog's notation. No declaration is looked up.
+A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: values are read in Dialog's notation: a string that is an entity URI (`did:…`) is an entity, `{"text:": "did:…"}` is text, and anything else takes the type JSON gives it. No declaration is looked up. `get` and `export` write values the same way, so every fact reads back as it was stored.
 
 | JSON | Facts |
 |---|---|
@@ -335,7 +335,7 @@ Dialog has a native answer to ordering: position names, a fractional index in th
 
 ### 7.4 Round-trip
 
-`dreams export <dir>` writes each note back to `<path>`, using the format its extension implies. Unmapped domains come back as nested keys, and child entities come back as the nested objects and ordered lists they were imported from, so a re-import derives the same ids. Each relation is written as the list of its values, as `get` shows it.
+`dreams export <dir>` writes each note back to `<path>`, using the format its extension implies. Unmapped domains come back as nested keys, and child entities come back as the nested objects and ordered lists they were imported from, so a re-import derives the same ids. Each relation is written as the list of its values, as `get` shows it. A test exports a seeded vault in Markdown, JSON and YAML and imports it into a fresh one: every fact comes back with its type. Numbers come back as Dialog stores them, by value: it keeps a signed `0` as a natural `0`.
 
 The original JSON bytes are not kept, so import followed by export is faithful to the facts, not to the bytes. That is deliberate: keeping a `record:` copy would be a second source of truth, and `record:` is not yet supported end to end in Dialog.
 

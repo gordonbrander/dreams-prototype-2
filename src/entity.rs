@@ -12,7 +12,7 @@ use crate::concepts;
 use crate::error::{Error, Result};
 use crate::markdown;
 use crate::note::{self, CONTENT, CREATED, DANGLING, LINK, PATH, PROTECTED, TITLE, XLINK};
-use crate::value::{self, to_json};
+use crate::value;
 use crate::vault::{self, Vault, assert};
 
 /// Relations dreams maintains itself; writes name them only through the
@@ -72,7 +72,7 @@ impl Facts {
             let (domain, name) = the.split_once('/').unwrap_or(("", the));
             // A relation is the set of its facts, and stored claims don't know
             // the attribute they are read as: always a list.
-            let v = Json::Array(values.iter().map(to_json).collect());
+            let v = Json::Array(values.iter().map(value::to_notation).collect());
             out.entry(domain).or_insert_with(|| json!({}))[name] = v;
         }
         if let Some(c) = content {

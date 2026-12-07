@@ -20,6 +20,40 @@ pub fn to_json(value: &Value) -> Json {
     }
 }
 
+/// Whether an untyped string reads as an entity: a `did:` URI, as in
+/// Dialog's notation, where a bare URI is an entity.
+fn reads_as_entity(s: &str) -> bool {
+    s.starts_with("did:") && entity(s).is_ok()
+}
+
+/// A value for a raw view (`get`, export), in Dialog's notation: text that
+/// would read back as an entity is tagged `{"text:": ...}`.
+pub fn to_notation(value: &Value) -> Json {
+    match value {
+        Value::String(s) if reads_as_entity(s) => serde_json::json!({ "text:": s }),
+        v => to_json(v),
+    }
+}
+
+/// `{"text:": s}`: text in Dialog's notation.
+pub fn tagged_text(json: &Json) -> Option<&str> {
+    json.as_object().filter(|o| o.len() == 1)?.get("text:")?.as_str()
+}
+
+/// An untyped scalar in Dialog's notation, as `to_notation` writes it: a
+/// bare entity URI is an entity, `{"text:": s}` is text, anything else
+/// as JSON types it. None for null, lists and other objects.
+pub fn from_notation(json: &Json) -> Option<Result<Value>> {
+    if let Some(s) = tagged_text(json) {
+        return Some(Ok(Value::String(s.into())));
+    }
+    match json {
+        Json::Null | Json::Array(_) | Json::Object(_) => None,
+        Json::String(s) if reads_as_entity(s) => Some(entity(s).map(Value::Entity)),
+        j => Some(from_json(j, None)),
+    }
+}
+
 /// A JSON scalar as a value. `as_type` is an attribute's declared type
 /// (`text:`, `entity:`, ...); without one, a string is text and a whole
 /// number is natural, or integer when negative.

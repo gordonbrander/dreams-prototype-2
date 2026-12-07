@@ -367,7 +367,8 @@ impl Server {
 
     #[tool(description = "Read what the vault holds about one entity. With `concept`, the entity as that concept: \
         its fields by name, including values rules derive; an error if it isn't one. Without, every stored fact, \
-        grouped by domain, each relation the list of its values, with `content` apart; several values are a \
+        grouped by domain, each relation the list of its values (text that looks like an entity URI is \
+        {\"text:\": ...}), with `content` apart; several values are a \
         many-valued attribute's, or a conflict. Pass `concept` to read them under its attributes. \
         `dreams.note.updated` is what put's `expect_updated` compares.")]
     async fn get(&self, Parameters(p): Parameters<GetParams>) -> Result<CallToolResult, McpError> {

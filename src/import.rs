@@ -210,15 +210,10 @@ async fn import_one(
     Ok(entity)
 }
 
-/// The values a document key writes, as JSON types them, except that a
-/// string that is an entity URI is an entity, as in Dialog's notation: a
-/// list is a set of values, anything else one value.
+/// The values a document key writes, read in Dialog's notation
+/// (`value::from_notation`): a list is a set of values, anything else one.
 fn untyped(v: &Json) -> Result<Set> {
-    let one = |i: &Json| match i.as_str().filter(|s| s.starts_with("did:")).map(value::entity) {
-        Some(Ok(e)) => Ok(Value::Entity(e)),
-        _ => value::from_json(i, None),
-    };
-    let values = as_list(v).iter().filter(|i| !i.is_null()).map(one).collect::<Result<Vec<_>>>()?;
+    let values = as_list(v).iter().filter_map(value::from_notation).collect::<Result<Vec<_>>>()?;
     Ok(if v.is_array() { Set::all(values) } else { Set { values, pick: Pick::Last } })
 }
 
@@ -286,17 +281,17 @@ fn field(
             Json::String(s) if s.starts_with("dreams:///") => {
                 refs.push(Ref { of: of.clone(), the: the.into(), href: s.clone(), file })
             }
-            Json::Object(fields) => {
+            Json::Object(fields) if is_child(v) => {
                 let c = child(of, the, None, fields, children, skipped)?;
                 children.push(vault::assert(of, the, Value::Entity(c), Pick::Last)?);
             }
-            Json::Array(items) if items.iter().all(Json::is_object) => {
+            Json::Array(items) if !items.is_empty() && items.iter().all(is_child) => {
                 for (i, item) in items.iter().enumerate() {
                     let c = child(of, the, Some(i), item.as_object().expect("an object"), children, skipped)?;
                     children.push(vault::assert(of, the, Value::Entity(c), Pick::All)?);
                 }
             }
-            Json::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
+            Json::Array(items) if items.iter().any(|i| is_child(i) || i.is_array()) => {
                 skipped.push(format!("{the}: lists that mix objects, lists and values are not imported"));
             }
             _ => {
@@ -339,11 +334,11 @@ fn child(
         }
         match v {
             Json::Null => {}
-            Json::Object(f) => {
+            Json::Object(f) if is_child(v) => {
                 let c = child(&me, &rel, None, f, children, skipped)?;
                 children.push(vault::assert(&me, &rel, Value::Entity(c), Pick::Last)?);
             }
-            Json::Array(items) if items.iter().all(Json::is_object) => {
+            Json::Array(items) if !items.is_empty() && items.iter().all(is_child) => {
                 for (i, item) in items.iter().enumerate() {
                     let c = child(&me, &rel, Some(i), item.as_object().expect("an object"), children, skipped)?;
                     children.push(vault::assert(&me, &rel, Value::Entity(c), Pick::All)?);
@@ -380,7 +375,7 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
                 if domain == concepts::NOTE {
                     continue;
                 }
-                let values = Json::Array(values.iter().map(value::to_json).collect());
+                let values = Json::Array(values.iter().map(value::to_notation).collect());
                 obj.insert(key.to_string(), Box::pin(inline(vault, values, depth + 1)).await?);
             }
             // A list item stays a list, even of one; the list it lands in sorts it.
@@ -393,7 +388,7 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
             }
             // A lone nested object: one child, not a list of them (a list item
             // comes back wrapped, with its index), so it re-imports as itself.
-            if out.len() == 1 && out[0].is_object() {
+            if out.len() == 1 && is_child(&out[0]) {
                 return Ok(out.remove(0));
             }
             order(out)
@@ -427,7 +422,12 @@ fn order(items: Vec<Json>) -> Json {
 const INDEX: &str = "index";
 
 fn scalar(v: &Json) -> Option<Value> {
-    if v.is_object() || v.is_array() || v.is_null() { None } else { value::from_json(v, None).ok() }
+    value::from_notation(v)?.ok()
+}
+
+/// A nested object, as opposed to a value tagged in Dialog's notation.
+fn is_child(v: &Json) -> bool {
+    v.is_object() && value::tagged_text(v).is_none()
 }
 
 fn as_list(v: &Json) -> Vec<Json> {
