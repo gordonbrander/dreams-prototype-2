@@ -16,7 +16,7 @@ Do this once, whichever services you use.
 
 ### An env file for secrets
 
-Webhook URLs and bot tokens are credentials, so they never go in the vault: the vault syncs, and agents can read it. Put them in a file only you can read, one `NAME=value` per line:
+Webhook URLs and bot tokens are credentials, so they never go in the vault: the vault syncs, and agents can read it. Put them in a file only you can read, in dotenv format (`NAME=value` lines):
 
 ```
 touch ~/.dreams.env && chmod 600 ~/.dreams.env

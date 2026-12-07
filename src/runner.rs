@@ -64,33 +64,11 @@ pub fn parse_duration(text: &str) -> Result<u64> {
     Ok(n * mult)
 }
 
-/// The pairs in an env file: `KEY=value` lines, with blank lines, `#`
-/// comments, an optional `export ` and optional matching quotes. For
-/// webhooks only: agents never get these.
-// ponytail: a dotenv subset, no multi-line values or interpolation; dotenvy if someone needs them.
+/// The pairs in a dotenv file, read without touching our own environment.
+/// For webhooks only: agents never get these.
 pub fn env_file(path: &Path) -> Result<Vec<(String, String)>> {
-    let text = std::fs::read_to_string(path).map_err(|e| Error::invalid(format!("env file {}: {e}", path.display())))?;
-    let mut out = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let bad = || Error::invalid(format!("env file {} line {}: expected KEY=value", path.display(), n + 1));
-        let (key, value) = line.split_once('=').ok_or_else(bad)?;
-        let key = key.trim();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(bad());
-        }
-        let value = value.trim();
-        let value = ['"', '\'']
-            .iter()
-            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
-            .unwrap_or(value);
-        out.push((key.to_string(), value.to_string()));
-    }
-    Ok(out)
+    let bad = |e| Error::invalid(format!("env file {}: {e}", path.display()));
+    dotenvy::from_path_iter(path).map_err(bad)?.map(|r| r.map_err(bad)).collect()
 }
 
 /// The folder an agent runs in: `cwd`, or `workspace`. A leading `~/` is
@@ -329,11 +307,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dreams-env-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".env");
-        std::fs::write(&file, "# secrets\n\nA=1\nexport B = \"x=y\"\nC='z'\n").unwrap();
+        std::fs::write(&file, "# secrets\n\nA=1\nexport B=\"x=y\"\nC='z'\n").unwrap();
         let pairs = env_file(&file).unwrap();
         assert_eq!(pairs, [("A".into(), "1".into()), ("B".into(), "x=y".into()), ("C".into(), "z".into())]);
         std::fs::write(&file, "not a pair\n").unwrap();
-        assert!(env_file(&file).unwrap_err().to_string().contains("line 1"));
+        assert!(env_file(&file).unwrap_err().to_string().contains(".env"));
         assert!(ctx().env().iter().all(|(k, _)| k != "A"), "agents never get the env file");
         let _ = std::fs::remove_dir_all(dir);
     }
