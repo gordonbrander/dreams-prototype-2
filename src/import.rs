@@ -203,26 +203,23 @@ async fn import_one(
     }
     let mut put = entity::Put { path: Some(path.into()), entity: Some(entity.clone()), ..Default::default() };
     for (the, v) in raw {
-        put.set.insert(the.clone(), untyped(vault, &the, &v).await?);
+        put.set.insert(the.clone(), untyped(&v)?);
     }
     let entity = entity::put(vault, put, true).await?;
     vault.write(children).await?;
     Ok(entity)
 }
 
-/// The values a document key writes, read as the attribute declared for its
-/// relation when there is one; otherwise as JSON types them.
-async fn untyped(vault: &Vault, the: &str, v: &Json) -> Result<Set> {
-    let declared = concept::declared(vault, the).await?;
-    let as_type = declared.as_ref().and_then(|d| d["as"].as_str().map(str::to_string));
-    let all = declared.as_ref().is_some_and(|d| d["pick"] == "all:") || v.is_array();
-    let mut values = Vec::new();
-    for item in as_list(v) {
-        if !item.is_null() {
-            values.push(value::from_json(&item, as_type.as_deref())?);
-        }
-    }
-    Ok(if all { Set::all(values) } else { Set { values, pick: concepts::pick(the) } })
+/// The values a document key writes, as JSON types them, except that a
+/// string that is an entity URI is an entity, as in Dialog's notation: a
+/// list is a set of values, anything else one value.
+fn untyped(v: &Json) -> Result<Set> {
+    let one = |i: &Json| match i.as_str().filter(|s| s.starts_with("did:")).map(value::entity) {
+        Some(Ok(e)) => Ok(Value::Entity(e)),
+        _ => value::from_json(i, None),
+    };
+    let values = as_list(v).iter().filter(|i| !i.is_null()).map(one).collect::<Result<Vec<_>>>()?;
+    Ok(if v.is_array() { Set::all(values) } else { Set { values, pick: Pick::Last } })
 }
 
 /// A document that names its concept: its keys are the concept's fields,
@@ -288,12 +285,6 @@ fn field(
             Json::Null => {}
             Json::String(s) if s.starts_with("dreams:///") => {
                 refs.push(Ref { of: of.clone(), the: the.into(), href: s.clone(), file })
-            }
-            // An ordered list of strings in a one-value text attribute, like a runner's argv: JSON text (SPEC §7.3).
-            Json::Array(_)
-                if concepts::attribute(the).is_some_and(|a| a["as"] == "text:" && a["pick"] != "all:") =>
-            {
-                raw.insert(the.into(), json!(v.to_string()));
             }
             Json::Object(fields) => {
                 let c = child(of, the, None, fields, children, skipped)?;

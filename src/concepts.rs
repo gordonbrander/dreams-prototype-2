@@ -61,21 +61,6 @@ pub fn builtin(name: &str) -> Option<Json> {
     builtins().into_iter().find(|(n, _)| *n == name).map(|(_, c)| c)
 }
 
-/// The declared descriptor of a relation, from the built-ins.
-pub fn attribute(the: &str) -> Option<Json> {
-    builtins().into_iter().find_map(|(_, c)| c["with"].as_object()?.values().find(|a| a["the"] == the).cloned())
-}
-
-/// The pick a relation is declared with by a built-in: `last:` when none.
-pub fn pick(the: &str) -> dialog_artifacts::Pick {
-    match attribute(the).and_then(|a| a["pick"].as_str().map(str::to_string)).as_deref() {
-        Some("all:") => dialog_artifacts::Pick::All,
-        Some("max:") => dialog_artifacts::Pick::Max,
-        Some("min:") => dialog_artifacts::Pick::Min,
-        _ => dialog_artifacts::Pick::Last,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,11 +70,12 @@ mod tests {
         for (name, c) in builtins() {
             serde_json::from_value::<ConceptDescriptor>(c).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        assert_eq!(attribute("dreams.note/link").unwrap()["as"], "entity:");
-        assert_eq!(attribute("dreams.run/exit-code").unwrap()["as"], "integer:64");
-        assert_eq!(attribute("dreams.note/updated").unwrap()["pick"], "max:");
-        assert_eq!(pick("dreams.note/tag"), dialog_artifacts::Pick::All);
-        assert_eq!(pick("dreams.note/title"), dialog_artifacts::Pick::Last);
+        let note = builtin("note").unwrap();
+        assert_eq!(note["with"]["link"]["as"], "entity:");
+        assert_eq!(note["with"]["updated"]["pick"], "max:");
+        assert_eq!(note["with"]["tag"]["pick"], "all:");
+        assert!(note["with"]["title"].get("pick").is_none(), "last: is the default");
+        assert_eq!(builtin("run").unwrap()["with"]["exit-code"]["as"], "integer:64");
         let task = builtin("task").unwrap();
         assert_eq!(task["with"]["runner"]["the"], "dreams.task/runner");
         assert_eq!(task["with"]["when"]["optional"], true);

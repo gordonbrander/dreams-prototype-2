@@ -5,7 +5,7 @@ use dreams::concept::{self, Put};
 use dreams::entity;
 use dreams::error::Error;
 use dreams::vault::{self, Vault};
-use serde_json::json;
+use serde_json::{self as json, json};
 
 struct Sandbox(std::path::PathBuf);
 
@@ -48,14 +48,15 @@ async fn concept_names_live_in_the_vault() {
     let recipe = json!({"description": "A recipe", "with": {
         "title": {"the": "dreams.note/title", "as": "text:", "description": "Its name"},
         "cuisine": {"the": "me.recipes/cuisine", "as": "text:", "description": "Cuisine"}}});
-    let first = concept::define(&v, "recipe", &recipe).await.unwrap();
+    let (first, warnings) = concept::define(&v, "recipe", &recipe).await.unwrap();
+    assert!(warnings.is_empty(), "title copies note's reading: {warnings:?}");
     assert_eq!(concept::names(&v).await.unwrap()["recipe"], "A recipe");
     assert_eq!(concept::get(&v, "recipe").await.unwrap()["with"]["cuisine"]["the"], "me.recipes/cuisine");
 
     // Redefining moves the name to the new shape.
     let mut again = recipe.clone();
     again["with"]["course"] = json!({"the": "me.recipes/course", "as": "text:", "description": "Course", "optional": true});
-    let second = concept::define(&v, "recipe", &again).await.unwrap();
+    let (second, _) = concept::define(&v, "recipe", &again).await.unwrap();
     assert_ne!(first, second);
     assert!(concept::get(&v, "recipe").await.unwrap()["with"]["course"].is_object());
 
@@ -68,11 +69,15 @@ async fn concept_names_live_in_the_vault() {
     concept::define(&v, "recipe", &again).await.unwrap();
     concept::get(&v, "recipe").await.unwrap();
 
-    // One relation, one attribute: a second reading of title is refused, with the one to copy.
-    let mut tags = recipe.clone();
-    tags["with"]["title"]["pick"] = json!("all:");
-    let err = concept::define(&v, "titles", &tags).await.unwrap_err().to_string();
-    assert!(err.contains("dreams.note/title") && err.contains("copy"), "{err}");
+    // Another reading of a declared relation is Dialog's to allow: defined, with a warning naming the one to copy.
+    let mut titles = recipe.clone();
+    titles["with"]["title"]["pick"] = json!("all:");
+    let (_, warnings) = concept::define(&v, "titles", &titles).await.unwrap();
+    assert!(warnings.len() == 1 && warnings[0].contains("dreams.note/title") && warnings[0].contains("copy"), "{warnings:?}");
+    entity::put(&v, entity::Put::at("x.md").with(dreams::note::TITLE, entity::Set::text("X")), false).await.unwrap();
+    let d = dreams::describe::describe(&v, Some("dreams.note/title")).await.unwrap();
+    let picks: Vec<&json::Value> = d["attributes"].as_array().unwrap().iter().map(|a| &a["pick"]).collect();
+    assert_eq!(picks, [&json!("last:"), &json!("all:")], "describe lists both readings");
     assert!(concept::define(&v, "note", &recipe).await.is_err(), "built-in names are taken");
 }
 
@@ -107,11 +112,16 @@ async fn a_document_that_names_its_concept_is_written_through_it() {
     let loose = entity::get(&v, "notes/loose.json").await.unwrap();
     assert!(matches!(loose.first("dreams.json/rating"), Some(dialog_artifacts::Value::SignedInt(_) | dialog_artifacts::Value::UnsignedInt(_))), "typed by JSON: {:?}", loose.to_json());
     assert_eq!(loose.texts("dreams.json/colors"), ["red"]);
+    let (_, list) = (0, entity::get(&v, "notes/loose.json").await.unwrap().to_json());
+    assert_eq!(list["dreams.json"]["colors"], "red", "one stored value reads as one value: {list:?}");
 }
 
 #[tokio::test]
 async fn the_dialog_skills_recipe_concept_defines_and_takes_its_example() {
     let (_s, v) = seeded().await;
+    let old = json!({"deduce": {"find": ["n"]}, "when": []});
+    let err = dreams::notation::query(&v, &old, 10).await.unwrap_err().to_string();
+    assert!(err.contains("top level"), "the old query shape is gone: {err}");
     let skill = include_str!("../src/seed/skills/dialog.md");
     let yaml = skill.split("```yaml\n").nth(1).unwrap().split("```").next().unwrap();
     let yaml: String = yaml.lines().map(|l| l.strip_prefix("   ").unwrap_or(l)).collect::<Vec<_>>().join("\n");

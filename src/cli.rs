@@ -542,8 +542,11 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             match cmd {
                 ConceptCmd::Get { name } => print_json(out, &concept::get(&v, &name).await?)?,
                 ConceptCmd::Define { name, file } => {
-                    let e = concept::define(&v, &name, &Json::String(read_text(&file, stdin)?)).await?;
+                    let (e, warnings) = concept::define(&v, &name, &Json::String(read_text(&file, stdin)?)).await?;
                     writeln!(out, "{name}: {e}")?;
+                    for w in warnings {
+                        eprintln!("warning: {w}");
+                    }
                 }
             }
         }

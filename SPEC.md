@@ -210,14 +210,15 @@ The Task concept also requires `dreams.note/path`, and so does the Runner concep
 - **Daily:** `dreams.daily/date` (derived from the path by a seeded rule, §5.4, never written) and `dreams.daily/intention` (optional). A daily note is a note whose path is a date.
 - **Concept:** `dreams.concept/name` (`all:`) and `dreams.concept/source`: the registry (§5.2).
 
-Every built-in that is a note (all but Version) also has note's `path`, and optional `title`, `content` and `tag`: the same attributes, so a search or a query over titles finds them all. One relation is declared once, with one type and pick; a test holds the built-ins to it.
+Every built-in that is a note (all but Version) also has note's `path`, and optional `title`, `content` and `tag`: the same attributes, so a search or a query over titles finds them all. The built-ins read each relation one way; a test holds them to it.
 
 ### 5.2 User concepts
 
 A user or agent names a concept with `define_concept` (MCP) or `dreams concept define <name> <file>`. A concept's identity is `concept:<hash>` of its attributes, as Dialog computes it; its name and description are not part of it. dreams states the name and the formal notation as facts on that entity: `dreams.concept/name` and `dreams.concept/source`. So the registry syncs and keeps history like any other facts.
 
 - **Names.** Lowercase letters, digits and `-`, and not a built-in's. Defining a name again moves it to the new shape: the name is retracted from the old entity. Two devices that define one name at once leave two entities holding it; `get_concept` refuses the name until it is defined again.
-- **One relation, one attribute.** A field over a relation that a built-in or a named concept already declares must read it the same way: same type, same pick. Otherwise `define_concept` refuses it and returns the descriptor to copy. A relation means one thing everywhere, and a concept that reuses `dreams.note/title` reads and writes the same facts the `note` concept does.
+- **Relations and attributes.** In Dialog a relation is only a name, and an attribute is a relation read under a type and a pick. Two readings of one relation are two attributes over the same facts, and Dialog allows them on purpose: apps can share a relation through different lenses. A concept that reuses note's attribute for `dreams.note/title` reads and writes the same facts the same way the `note` concept does, which is nearly always what an agent means. So `define_concept` warns about a field that reads a declared relation under another type or pick, and gives the descriptor to copy. It still defines the concept.
+- **No lookup by relation.** Facts don't know which attribute they are read as, so dreams never works an attribute out from a relation. A typed write or read goes through a concept's attribute; raw reads (`get` without a concept, `export`) show the claims as stored; raw writes (`transact`, untyped import) take their types from the caller or from JSON.
 - **Schema notes.** Earlier versions named concepts with notes under `schemas/`. Seeding defines each under its file's stem (`schemas/recipe.yaml` becomes `recipe`) and deletes the note. A name spelled `schemas/<name>.yaml` still resolves.
 
 `describe` (§8.2) lists the built-ins and the named concepts, by name and description; `get_concept` gives one's definition.
@@ -309,7 +310,7 @@ Dialog's `Importer` trait is only `Stream<Item = Result<Artifact, _>>`. The JSON
 
 ### 7.2 Mapping
 
-A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: a value takes the type of the attribute declared for its relation, if one is, and otherwise the type JSON gives it.
+A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: a value takes the type JSON gives it, and a string that is an entity URI is an entity, as in Dialog's notation. No declaration is looked up.
 
 | JSON | Facts |
 |---|---|
@@ -322,7 +323,7 @@ A document with a top-level `concept` key is written through that concept (§5.3
 | Number, boolean | The number or boolean value. |
 | `null` | No fact. Absence is how Dialog says null. |
 | Array of scalars | One fact per element, and the attribute is declared `all:`. Order and duplicates are lost, which is right for tags and sets. |
-| Array that must keep its order | One `text:` value holding the array as JSON (§7.3), when the relation is declared `text:` with one value. |
+| Array that must keep its order | Only in a concept document: a one-value `text:` field stores the array as JSON (§7.3). In an untyped document, an array is a set. |
 | Nested object | A child entity linked by `entity:`. Its keys go under the domain `<domain>.<kebab(k)>`. Its id is content-derived from `(parent entity, key)` (`EntityExt::of`), so re-imports and edits update the same child. |
 | Array of objects | Child entities with ids derived from `(parent, key, index)`, linked from the parent with `all:`. Each child carries `<domain>.<kebab(k)>/index` (`natural:`) so that export restores the order. Children nest to any depth, until a relation name passes 64 bytes; that key is reported. Arrays that mix objects, arrays and values are reported and skipped. |
 
@@ -353,14 +354,14 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 
 | Tool | Input | Output |
 |---|---|---|
-| `describe` | optional `domain` prefix | `concepts`: every concept, built-in or named, by name, with its description. `attributes`: every attribute in use, with its full descriptor (`the`, `as`, `pick`, `description`) and a fact count, and every attribute a rule derives (`derived`). Relations no concept declares are marked `undeclared`, with the value types seen and `multi` (some entity has more than one value). `rules`: installed rules, quarantined ones flagged. |
+| `describe` | optional `domain` prefix | `concepts`: every concept, built-in or named, by name, with its description. `attributes`: every attribute in use, with its full descriptor (`the`, `as`, `pick`, `description`) and its relation's fact count, and every attribute a rule derives (`derived`). A relation read as several attributes lists each. Relations no concept declares are marked `undeclared`, with the value types seen and `multi` (some entity has more than one value). `rules`: installed rules, quarantined ones flagged. |
 | `get_concept` | `name` | The concept in formal notation: `description`, and `with`, its fields. |
 | `query` | `rule` (formal notation, JSON or YAML), optional `cursor` | Rows as JSON objects keyed by the `find` names. Read-only, with a 5 s timeout. |
 | `search` | `q`, optional `tag`, `prefix`, `cursor` | Tantivy hits: entity, path, title, snippet, score (§9). |
 | `get` | `path`, `dreams://` URI, or entity; optional `concept` | The stored facts, grouped by domain. With `concept`, the entity as that concept: fields by name, derived values included; an error if it isn't one. |
 | `put` | `concept`; `path` or `entity`; `fields` (by name); optional `expect_updated` | Writes through the concept (§5.3). Updates `updated`, `by` and links. Returns the stored facts. |
 | `delete` | `path` or entity | Retracts every fact of the entity (§3.5). A feed item keeps its feed and key, so a later pull doesn't bring it back. |
-| `transact` | `assert`: `[{the, of, is}]`, `retract`: `[{the, of, is}]` | Raw facts in one commit. Refused for `dialog.*`, `dreams.deploy/*`, attributes dreams maintains, and protected entities (§10.5). |
+| `transact` | `assert`: `[{the, of, is, as?, pick?}]`, `retract`: `[{the, of, is, as?}]` | Raw facts in one commit. Refused for `dialog.*`, `dreams.deploy/*`, attributes dreams maintains, and protected entities (§10.5). |
 | `define_concept` | `name`, `concept` (formal notation) | Names a concept (§5.2). |
 | `define_rule` | `rule` (formal notation) | Installs a deductive rule (§5.4). |
 | `backlinks` | note | Notes that link to it. A canned query, and also a worked example. |
@@ -392,7 +393,6 @@ MCP **skills** and **prompts** are served as in the spike:
   - It is accepted in `query`, `define_rule` and task `when`.
   - An installed rule stores the expanded form, so it keeps working if the name later moves.
   - This shorthand retires if Dialog's abbreviated notation, which can name concepts, gets an expander (§8.4).
-- `"deduce": {"find": [...]}`, the shape earlier versions used, is still read, so saved task queries keep working.
 
 Example: notes tagged `dream`, newest first by path.
 

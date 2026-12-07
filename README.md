@@ -96,7 +96,7 @@ A few ideas explain most of dreams.
 
 **Writes always land.** There are no revision numbers to send back, and no "stale write" errors. If two devices change the same value without seeing each other, a sync keeps both values, and dreams shows that as a [conflict](#conflicts) for you or an agent to settle.
 
-**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of fields over attributes is a *concept*: a lens, so one entity can be a task and a note at once. Concepts share attributes: `title` is `dreams.note/title` in every concept that has one. Writes go through a concept, which checks them. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
+**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of fields over attributes is a *concept*: a lens, so one entity can be a task and a note at once. A relation (`dreams.note/title`) is only a name; an *attribute* is a relation read under a type and a pick, and one relation may be read as several. The built-ins share note's attributes: `title` is the same attribute in every concept that has one. Writes go through a concept, which checks them. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
 
 **Two repositories.** `vault` holds everything that syncs. `local` holds what belongs to one device: which tasks run here, their schedules and leases, and the remotes. `local` never syncs.
 
@@ -200,7 +200,7 @@ with:
 dreams concept define recipe recipe.yaml
 ```
 
-Agents do the same with the `define_concept` tool. The name is a fact on the concept's own entity (`concept:<hash>` of its attributes), so it syncs like any other. From then on, queries can use the concept by name (`{"concept": "recipe"}`), and `put` with `concept: recipe` writes only its fields, checks their types, and refuses a write that leaves out a required field. A field over a relation that another concept already declares must read it the same way (type and pick), so one relation means one thing. Entities that do not fit simply do not match. Nothing is migrated or deleted.
+Agents do the same with the `define_concept` tool. The name is a fact on the concept's own entity (`concept:<hash>` of its attributes), so it syncs like any other. From then on, queries can use the concept by name (`{"concept": "recipe"}`), and `put` with `concept: recipe` writes only its fields, checks their types, and refuses a write that leaves out a required field. A field over a relation that another concept already declares should copy its type and pick, so both read the same facts the same way; one that reads it otherwise is defined, with a warning. Entities that do not fit simply do not match. Nothing is migrated or deleted.
 
 `dreams describe` is the map of the vault. It lists every concept by name and description; every relation in use with its type, pick, and count, and every relation a rule derives; and every installed rule. A relation that no concept declares is marked `undeclared`, with the types seen and `multi: true` when some entity holds more than one value. Agents call it before they write, so that the same kind of thing does not get two names.
 

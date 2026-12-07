@@ -247,8 +247,8 @@ pub async fn publish(vault: &Vault, href: &str) -> Result<SyncReport> {
         if the == vault::UPDATED || the == vault::BY {
             continue;
         }
-        let pick = if values.len() > 1 { dialog_artifacts::Pick::All } else { crate::concepts::pick(the) };
-        changes.extend(entity::replace(&facts.entity, the, old.values(the), values, &pick)?);
+        // Copy the claims as stored: add and retract, never succeed.
+        changes.extend(entity::replace(&facts.entity, the, old.values(the), values, &dialog_artifacts::Pick::All)?);
     }
     public.write(changes).await?;
     sync(vault, true).await

@@ -158,13 +158,12 @@ pub async fn define_rule(vault: &Vault, rule: &Json) -> Result<String> {
 }
 
 pub fn plan(mut rule: Map<String, Json>, concepts: &BTreeMap<String, Json>) -> Result<Plan> {
-    // `find` heads nothing: it is the query's own clause. `"deduce": {"find": ...}`
-    // is how queries spelled it before, and saved task queries still do.
-    if let Some(find) = rule.remove("find") {
-        if rule.contains_key("deduce") {
-            return Err(Error::query("give `find` or `deduce`, not both", Some("`find` for bindings; `deduce` to dry-run a rule")));
-        }
-        rule.insert("deduce".into(), json!({"find": find}));
+    if rule.get("deduce").is_some_and(|d| d.get("find").is_some()) {
+        return Err(Error::query("`find` goes at the top level, not in `deduce`", Some(r#"{"find": ["note", "path"], "when": [...]}"#)));
+    }
+    let find = rule.remove("find");
+    if find.is_some() && rule.contains_key("deduce") {
+        return Err(Error::query("give `find` or `deduce`, not both", Some("`find` for bindings; `deduce` to dry-run a rule")));
     }
     if constrains_a_variable(&Json::Object(rule.clone())) {
         // Dialog parses `{"?": {"where": ...}}` at this tag but ignores it.
@@ -179,9 +178,9 @@ pub fn plan(mut rule: Map<String, Json>, concepts: &BTreeMap<String, Json>) -> R
         Some(_) => return Err(Error::query("`reduce` must be an object", None)),
         None => None,
     };
-    let deduce = rule.get("deduce").cloned().unwrap_or(Json::Null);
-    let Some(find) = deduce.get("find") else {
-        // A full head: the caller binds `this` and names the fields.
+    let Some(find) = find else {
+        // A rule's head: a dry run returns its conclusions, `this` and the fields.
+        let deduce = rule.get("deduce").cloned().unwrap_or(Json::Null);
         let fields: Vec<String> = deduce["with"].as_object().map(|w| w.keys().cloned().collect()).unwrap_or_default();
         let descriptor = descriptor(rule)?;
         let mut columns = vec!["this".to_string()];
@@ -360,8 +359,10 @@ mod tests {
 
     #[test]
     fn find_becomes_a_head_and_this_is_renamed() {
+        let old = parse(&json!({"deduce": {"find": ["note"]}, "when": []})).unwrap();
+        assert!(plan(old, &BTreeMap::new()).unwrap_err().to_string().contains("top level"));
         let rule = parse(&json!({
-            "deduce": {"find": ["note", "path"]},
+            "find": ["note", "path"],
             "when": [{"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
                       "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}]
         }))

@@ -24,7 +24,7 @@ An **attribute** is a relation plus two things:
 
 A **concept** is a named set of fields, each an attribute. It is a lens on entities: an entity is an instance of a concept when it has a value for every required field. Nothing records the type of an entity, and one entity can be an instance of several concepts. For example, an entity with `dreams.note/path`, `dreams.task/runner`, `dreams.task/every`, and `dreams.task/prompt` is a task, and also a note.
 
-One relation is one attribute everywhere. The `title` field of `note`, `task`, and `bookmark` is the same attribute, `dreams.note/title`, so a question about titles finds all of them.
+A relation is only a name. Two attributes can read one relation differently, for example `dreams.note/tag` under `all:` (every tag) and under `last:` (the newest). The concepts in the vault share note's attributes: the `title` field of `note`, `task`, and `bookmark` is one attribute, so a question about titles finds all of them.
 
 A **rule** derives an attribute from other facts. A derived value reads like a stored one, in every query and concept. For example, a seeded rule derives a daily note's `dreams.daily/date` from its path.
 
@@ -251,7 +251,7 @@ Each recipe is a complete `rule`. Change the constants.
 
 Write through a concept: call `put` with `concept`, `path`, and the concept's fields by name in `fields`. The vault checks each value's type, and that the entity is then an instance of the concept. It updates `updated`, `by`, and the links.
 
-For facts that no concept covers, use `transact` with `assert` and `retract`, each a list of `{the, of, is}`.
+For facts that no concept covers, use `transact` with `assert` and `retract`, each a list of `{the, of, is}`. Add `as` for a type that JSON does not give, for example `"as": "entity:"` with a path or an entity URI, or `"as": "natural:"`. Copy `as` and `pick` from `describe`.
 
 - A new value of a `last:` attribute replaces the old value. You do not need to retract it.
 - A new value of an `all:` attribute is added to the others. To remove a value, retract it.
@@ -294,7 +294,7 @@ You can store any kind of thing, for example recipes, people, or claims from pap
        optional: true
    ```
 
-   A field over a relation that is already declared must copy its `as` and `pick`. If it does not, the vault refuses the concept and gives the descriptor to copy.
+   For a field over a relation that is already declared, copy its `as` and `pick`, so your concept reads the same facts the same way. If you read it another way, the vault defines the concept but warns, and gives the descriptor to copy.
 5. Write things of this kind with `put` and `concept` set to `recipe`, for example `{"concept": "recipe", "path": "recipes/pad-thai.md", "fields": {"cuisine": "thai", "ingredient": ["rice", "lime"]}}`.
 6. Query them by name: `{"assert": {"concept": "recipe"}, "where": {…}}`. Read one with `get` and `concept` set to `recipe`.
 

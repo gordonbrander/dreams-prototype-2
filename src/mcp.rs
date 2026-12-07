@@ -220,8 +220,12 @@ pub struct Fact {
     pub the: String,
     /// The entity: an entity URI, or the path of a note.
     pub of: String,
-    /// The value: text, number, boolean, or for an entity attribute a URI or a note path.
+    /// The value: text, number, boolean, or with `as: "entity:"` an entity URI or a note path.
     pub is: Json,
+    /// The value's type, e.g. `entity:`, `natural:`, `integer:`, `float:`. Default: as JSON types it
+    /// (a string is `text:`). Copy it from the attribute you mean, in describe.
+    #[serde(rename = "as")]
+    pub as_type: Option<String>,
     /// For assert: `last:` (default; replaces the value) or `all:` (adds a value).
     pub pick: Option<String>,
 }
@@ -363,7 +367,8 @@ impl Server {
 
     #[tool(description = "Read what the vault holds about one entity. With `concept`, the entity as that concept: \
         its fields by name, including values rules derive; an error if it isn't one. Without, every stored fact, \
-        grouped by domain, with `content` apart; several values of a one-value attribute are a conflict. \
+        grouped by domain, with `content` apart; several values are a list: a many-valued attribute's, or a \
+        conflict. Pass `concept` to read them under its attributes. \
         `dreams.note.updated` is what put's `expect_updated` compares.")]
     async fn get(&self, Parameters(p): Parameters<GetParams>) -> Result<CallToolResult, McpError> {
         let facts = entity::get(&self.vault, &p.note).await.map_err(to_mcp)?;
@@ -396,8 +401,8 @@ impl Server {
     }
 
     #[tool(description = "Assert and retract raw facts {the, of, is} in one commit, through no concept: for facts \
-        no concept covers. `of` is an entity URI or a path. A value is read as the attribute declared for its \
-        relation, when one is. An assert under `last:` (default) replaces the value; under `all:` it adds one. A \
+        no concept covers. `of` is an entity URI or a path. A value's type is `as`, or the JSON type; copy `as` and \
+        `pick` from the attribute you mean, in describe. An assert under `last:` (default) replaces the value; under `all:` it adds one. A \
         retract removes the exact value. Refused for dialog.*, dreams.deploy/*, attributes dreams maintains, and \
         protected entities.")]
     async fn transact(&self, Parameters(p): Parameters<TransactParams>) -> Result<CallToolResult, McpError> {
@@ -415,13 +420,13 @@ impl Server {
     }
 
     #[tool(description = "Name a new kind of thing. Check describe's concepts first, and define one only when none \
-        fits. Reuse attributes: a field over a relation already declared must copy its descriptor (type and pick), \
-        or the definition is refused with the one to copy. For instances that are notes, include note's `path`, \
+        fits. Reuse attributes: for a field over a relation already declared, copy its descriptor (type and pick), \
+        so both read the same facts the same way; a field that reads it otherwise is defined, with a warning. For instances that are notes, include note's `path`, \
         `title`, `content` and `tag` (see get_concept note). A concept is a lens: the same entity can be an instance \
         of several. Defining a name again replaces what it names. Then write instances with put.")]
     async fn define_concept(&self, Parameters(p): Parameters<DefineConceptParams>) -> Result<CallToolResult, McpError> {
-        let e = concept::define(&self.vault, &p.name, &p.concept).await.map_err(to_mcp)?;
-        ok(json!({ "name": p.name, "entity": e.to_string() }))
+        let (e, warnings) = concept::define(&self.vault, &p.name, &p.concept).await.map_err(to_mcp)?;
+        ok(json!({ "name": p.name, "entity": e.to_string(), "warnings": warnings }))
     }
 
     #[tool(description = "Install a deductive rule: when its body (`when`, optional `unless`) holds, the attributes \
@@ -590,9 +595,7 @@ impl Server {
             if checked.insert(of.clone()) && entity::load(&self.vault, &of).await?.is_protected() {
                 return Err(Error::protected(&fact.of));
             }
-            let declared = concept::declared(&self.vault, &fact.the).await?;
-            let as_type = declared.as_ref().and_then(|d| d["as"].as_str()).map(value::kind);
-            let is = match (&fact.is, as_type) {
+            let is = match (&fact.is, fact.as_type.as_deref().map(value::kind)) {
                 (Json::String(s), Some("entity:")) if !s.starts_with("did:") => Value::Entity(entity::resolve(&self.vault, s).await?),
                 (j, t) => from_json(j, t)?,
             };

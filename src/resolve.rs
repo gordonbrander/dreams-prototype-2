@@ -166,12 +166,12 @@ pub async fn resolve(vault: &Vault, href: &str, the: &str, reply: &Reply, truste
     let mut put = entity::Put::of(&crate::value::entity(&c.entity)?);
     match (the, &value) {
         (PATH, Json::String(s)) => put.path = Some(s.clone()),
-        (CONTENT | TITLE, Json::String(s)) => put = put.with(the, Set::text(s.clone())),
-        (CONTENT | TITLE | PATH, _) => return Err(Error::invalid(format!("{the} must be text"))),
+        (PATH, _) => return Err(Error::invalid(format!("{the} must be text"))),
         _ => {
-            let declared = crate::concept::declared(vault, the).await?;
-            let as_type = declared.as_ref().and_then(|d| d["as"].as_str());
-            put = put.with(the, Set { values: vec![crate::value::from_json(&value, as_type)?], pick: crate::concepts::pick(the) });
+            // The merged value takes the type the conflicting values have.
+            let stored = vault.values(&put.entity.clone().expect("an entity"), the).await?;
+            let as_type = stored.first().map(crate::value::type_of);
+            put = put.with(the, Set { values: vec![crate::value::from_json(&value, as_type)?], pick: dialog_artifacts::Pick::Last });
         }
     }
     entity::put(vault, put, trusted).await?;

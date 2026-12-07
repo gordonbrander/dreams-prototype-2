@@ -69,8 +69,9 @@ impl Facts {
                 continue;
             }
             let (domain, name) = the.split_once('/').unwrap_or(("", the));
-            let many = values.len() > 1 || concepts::pick(the) == Pick::All;
-            let v = if many { Json::Array(values.iter().map(to_json).collect()) } else { to_json(&values[0]) };
+            // Stored claims don't know the attribute they are read as: several
+            // values are a list, whether many-valued or a conflict.
+            let v = if values.len() > 1 { Json::Array(values.iter().map(to_json).collect()) } else { to_json(&values[0]) };
             out.entry(domain).or_insert_with(|| json!({}))[name] = v;
         }
         if let Some(c) = content {

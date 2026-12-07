@@ -32,13 +32,16 @@ pub async fn describe(vault: &Vault, domain: Option<&str>) -> Result<Json> {
         s.1.insert(value::type_of(&a.is));
         *s.2.entry(a.of).or_default() += 1;
     }
+    // A relation read as several attributes lists each; `count` is the relation's.
+    let declared = concept::attributes(vault).await?;
     let mut attributes: Vec<Json> = Vec::new();
     for (the, (count, types, per_entity)) in stats {
         let multi = per_entity.values().any(|n| *n > 1);
-        attributes.push(match concept::declared(vault, &the).await? {
-            Some(d) => tidy(d, json!(count)),
-            None => json!({"the": the, "undeclared": true, "types": types, "multi": multi, "count": count}),
-        });
+        let readings: Vec<&Json> = declared.iter().filter(|a| a["the"] == the.as_str()).collect();
+        if readings.is_empty() {
+            attributes.push(json!({"the": the, "undeclared": true, "types": types, "multi": multi, "count": count}));
+        }
+        attributes.extend(readings.into_iter().map(|a| tidy(a.clone(), json!(count))));
     }
 
     // Attributes rules derive: they read like stored ones, so list them too.
@@ -49,7 +52,8 @@ pub async fn describe(vault: &Vault, domain: Option<&str>) -> Result<Json> {
             if !the.starts_with(prefix) {
                 continue;
             }
-            match attributes.iter_mut().find(|x| x["the"] == the) {
+            let same = |x: &&mut Json| x["the"] == the && x["as"] == a["as"] && x["pick"] == a.get("pick").cloned().unwrap_or(json!("last:"));
+            match attributes.iter_mut().find(same) {
                 Some(x) => x["derived"] = json!(true),
                 None => {
                     let mut d = tidy(a.clone(), Json::Null);

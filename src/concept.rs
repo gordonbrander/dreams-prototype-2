@@ -79,23 +79,29 @@ pub async fn names(vault: &Vault) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// The attribute a relation is declared as, by a built-in or a registered
-/// concept. dreams keeps one attribute per relation (see `define`), so this
-/// is the attribute, not a guess.
-pub async fn declared(vault: &Vault, the: &str) -> Result<Option<Json>> {
-    if let Some(a) = concepts::attribute(the) {
-        return Ok(Some(a));
-    }
+/// Every attribute a concept declares: the built-ins', then the registry's.
+/// One relation may be read as several attributes (another type or pick);
+/// each is listed once.
+pub async fn attributes(vault: &Vault) -> Result<Vec<Json>> {
+    let mut concepts: Vec<Json> = concepts::builtins().into_iter().map(|(_, c)| c).collect();
     for a in vault.claims(dialog_artifacts::ArtifactSelector::new().the(vault::relation(SOURCE)?)).await? {
-        let Some(c) = value::text(&a.is).and_then(|t| serde_json::from_str::<Json>(t).ok()) else { continue };
-        if let Some(field) = c["with"].as_object().and_then(|w| w.values().find(|f| f["the"] == the)) {
-            return Ok(Some(field.clone()));
+        if let Some(c) = value::text(&a.is).and_then(|t| serde_json::from_str::<Json>(t).ok()) {
+            concepts.push(c);
         }
     }
-    Ok(None)
+    let mut out: Vec<Json> = Vec::new();
+    for c in concepts {
+        for field in c["with"].as_object().into_iter().flat_map(|w| w.values()) {
+            let same = |a: &Json| a["the"] == field["the"] && reading(a) == reading(field);
+            if field["the"].is_string() && !out.iter().any(same) {
+                out.push(field.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// The type and pick that make two declarations one attribute.
+/// The type and pick: with the relation, what makes an attribute.
 fn reading(attribute: &Json) -> (String, String) {
     let as_type = attribute["as"].as_str().map(value::kind).unwrap_or_default().to_string();
     let pick = attribute["pick"].as_str().unwrap_or("last:").to_string();
@@ -104,9 +110,10 @@ fn reading(attribute: &Json) -> (String, String) {
 
 /// Name a concept: state its name and source on its entity, `concept:<hash>`
 /// of its attributes. Naming another shape with a name moves the name.
-/// A field must read its relation as the attribute already declared for it,
-/// so a relation means one thing everywhere.
-pub async fn define(vault: &Vault, name: &str, concept: &Json) -> Result<Entity> {
+/// Returns warnings for fields that read a relation another way than a
+/// declared attribute does: Dialog allows it, but the two read the same
+/// facts differently, which is rarely what an agent means.
+pub async fn define(vault: &Vault, name: &str, concept: &Json) -> Result<(Entity, Vec<String>)> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
         return Err(Error::invalid(format!("concept name {name:?}: use lowercase letters, digits and -")));
     }
@@ -115,24 +122,22 @@ pub async fn define(vault: &Vault, name: &str, concept: &Json) -> Result<Entity>
     }
     let concept = Json::Object(crate::notation::parse(concept)?);
     let parsed = descriptor(name, &concept)?;
-    let mut errors = Vec::new();
+    let declared = attributes(vault).await?;
+    let mut warnings = Vec::new();
     for (field, attribute) in concept["with"].as_object().into_iter().flatten() {
         let Some(the) = attribute["the"].as_str() else { continue };
-        if let Some(existing) = declared(vault, the).await?
-            && reading(&existing) != reading(attribute)
-        {
-            let mut copy = existing.clone();
+        let others: Vec<&Json> = declared.iter().filter(|a| a["the"] == the).collect();
+        if !others.is_empty() && !others.iter().any(|a| reading(a) == reading(attribute)) {
+            let ((mine, my_pick), (theirs, their_pick)) = (reading(attribute), reading(others[0]));
+            let mut copy = others[0].clone();
             if let Some(o) = copy.as_object_mut() {
                 o.remove("optional");
             }
-            errors.push(FieldError {
-                the: the.into(),
-                message: format!("field {field} reads {the} differently than it is declared; copy {copy}, or use another relation"),
-            });
+            warnings.push(format!(
+                "field {field} reads {the} as {mine} {my_pick}, but it is declared as {theirs} {their_pick}; \
+                 the two read the same facts differently. To read them the same way, copy {copy}"
+            ));
         }
-    }
-    if !errors.is_empty() {
-        return Err(Error::Validation { concept: name.into(), errors });
     }
     let this = parsed.this();
     let mut changes = Vec::new();
@@ -149,7 +154,7 @@ pub async fn define(vault: &Vault, name: &str, concept: &Json) -> Result<Entity>
     changes.push(vault::assert(&this, NAME, Value::String(name.into()), Pick::All)?);
     changes.push(vault::assert(&this, SOURCE, Value::String(concept.to_string()), Pick::Last)?);
     vault.write(changes).await?;
-    Ok(this)
+    Ok((this, warnings))
 }
 
 /// A write through a concept: fields by the concept's names.
