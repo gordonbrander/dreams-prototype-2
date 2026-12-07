@@ -121,7 +121,7 @@ Backlinks need no extra storage. A query for `dreams.note/link` with the value b
 | `_conflicts` | A query (§6) | Concurrent values stay visible under `all:`. |
 | `doc_heads`, `doc_tags`, `docs_fts` mirrors and triggers | Dialog indexes + Tantivy (§9) | |
 
-**Writes are no longer conditional.** The spike refused an update whose `_parent` was stale; here a write always lands. Lost-update protection for long content comes from the conflict view (§6), not from refusing writes. A `put_note` may still pass `expect_updated` (the `updated` value it read). dreams then refuses the write if the current value differs, for agents that want compare-and-set.
+**Writes are no longer conditional.** The spike refused an update whose `_parent` was stale; here a write always lands. Lost-update protection for long content comes from the conflict view (§6), not from refusing writes. A `put` may still pass `expect_updated` (the `updated` value it read). dreams then refuses the write if the current value differs, for agents that want compare-and-set.
 
 ### 3.5 Deleting
 
@@ -202,27 +202,36 @@ The Task concept also requires `dreams.note/path`, and so does the Runner concep
 
 - **Runner:** `dreams.runner/command` (an ordered argv, §7.3), `dreams.runner/timeout` (`text:`)
 - **Version:** `dreams.version/source` (`entity:`), the task or runner that a version freezes (§10.3).
-- **Run:** `dreams.run/task` (`entity:`), `dreams.run/version` (`entity:`, the task version that ran, §10.3), `dreams.run/peer` (`text:`, device DID), `dreams.run/started` and `dreams.run/finished` (`natural:`), `dreams.run/exit-code` (`integer:`, optional), `dreams.run/error` (`text:`, optional). The agent's last message goes in `dreams.note/content`.
+- **Run:** `dreams.run/task` (`entity:`), `dreams.run/version` (`entity:`, the task version that ran, §10.3), `dreams.run/peer` (`text:`, device DID), `dreams.run/started` and `dreams.run/finished` (`natural:`), `dreams.run/exit-code` (`integer:`, optional), `dreams.run/error` (`text:`, optional). The agent's last message goes in `content`.
 - **Feed:** `dreams.feed/url`, `dreams.feed/instructions` (optional), and html2feed options, each optional: `dreams.feed/include` and `exclude` (`all:` globs), `item-selector`, `link-selector`, `title-selector`, `date-selector`, `summary-selector` (CSS), `limit` (`natural:`), `force-scrape` (`boolean:`)
 - **Feed item:** `dreams.feed-item/feed` (`entity:`), `dreams.feed-item/key`, `url`, `guid`, `published` (each optional except `feed` and `key`)
-- **Skill / Prompt:** `dreams.skill/name` or `dreams.prompt/name`, `dreams.skill/description` or `dreams.prompt/description`. The body is `dreams.note/content`.
-- **Daily note / Bookmark:** the spike's seeded schemas, ported the same way (`dreams.daily/intention`, `dreams.bookmark/url`).
+- **Skill / Prompt:** `dreams.skill/name` or `dreams.prompt/name`, `dreams.skill/description` or `dreams.prompt/description`. The body is `content`.
+- **Bookmark:** `dreams.bookmark/url`.
+- **Daily:** `dreams.daily/date` (derived from the path by a seeded rule, §5.4, never written) and `dreams.daily/intention` (optional). A daily note is a note whose path is a date.
+- **Concept:** `dreams.concept/name` (`all:`) and `dreams.concept/source`: the registry (§5.2).
+
+Every built-in that is a note (all but Version) also has note's `path`, and optional `title`, `content` and `tag`: the same attributes, so a search or a query over titles finds them all. One relation is declared once, with one type and pick; a test holds the built-ins to it.
 
 ### 5.2 User concepts
 
-A user or agent defines a concept by writing a **schema note**. It has a path under `schemas/`, the tag `schema`, and content that is the concept in formal notation (JSON or YAML). This is the spike's "a schema is a document" convention, carried over unchanged. It still syncs, and it is still versioned by Dialog history.
+A user or agent names a concept with `define_concept` (MCP) or `dreams concept define <name> <file>`. A concept's identity is `concept:<hash>` of its attributes, as Dialog computes it; its name and description are not part of it. dreams states the name and the formal notation as facts on that entity: `dreams.concept/name` and `dreams.concept/source`. So the registry syncs and keeps history like any other facts.
 
-`dreams describe` and the MCP `describe` tool (§8.2) read schema notes along with the built-ins.
+- **Names.** Lowercase letters, digits and `-`, and not a built-in's. Defining a name again moves it to the new shape: the name is retracted from the old entity. Two devices that define one name at once leave two entities holding it; `get_concept` refuses the name until it is defined again.
+- **One relation, one attribute.** A field over a relation that a built-in or a named concept already declares must read it the same way: same type, same pick. Otherwise `define_concept` refuses it and returns the descriptor to copy. A relation means one thing everywhere, and a concept that reuses `dreams.note/title` reads and writes the same facts the `note` concept does.
+- **Schema notes.** Earlier versions named concepts with notes under `schemas/`. Seeding defines each under its file's stem (`schemas/recipe.yaml` becomes `recipe`) and deletes the note. A name spelled `schemas/<name>.yaml` still resolves.
+
+`describe` (§8.2) lists the built-ins and the named concepts, by name and description; `get_concept` gives one's definition.
 
 ### 5.3 Typing and validation
 
-- **Typing is structural.** Nothing records "this entity is a Task". A query for the Task concept finds every entity that has its required attributes. Two vaults that define the same attributes have the same concept.
-- **Validation is opt-in, on write.** `put_note` takes an optional `concept` (a schema note path, or a built-in name like `task`). dreams then refuses the write if a required field is missing or a value has the wrong type. The raw `transact` tool does not validate; Dialog "simply accretes".
-- **No more pinning.** The spike pinned `_type` to a schema revision so old documents kept their old schema. Here, editing a schema note changes the concept's identity, and old entities simply match whichever concepts they still satisfy.
+- **Typing is structural.** Nothing records "this entity is a Task". A concept is a lens: a query for the Task concept finds every entity that has its required attributes, and one entity may be an instance of several concepts.
+- **Writes go through a concept.** `put` names a concept, and its `fields` are the concept's fields by name. dreams refuses a field the concept lacks, and type-checks each value with Dialog's attribute descriptor. Then it runs the concept as a Dialog query, with `this` bound, over the vault plus the pending write (an overlay, retractions included). If no row comes back, the write is refused, naming the required fields that read nothing. Derived attributes count: a `daily` write passes only when the date rule derives a `date` from the path.
+- **The associative layer accretes.** `transact` writes raw facts and checks nothing but protection, as Dialog does.
+- **No pinning.** Redefining a concept changes its identity, and old entities simply match whichever concepts they still satisfy.
 
 ### 5.4 Rules
 
-Agents and users may install **deductive** rules (`define` tool, `dreams rule add`). They are stored by Dialog under `dialog.rule/*` and sync with the vault. Useful seeded rules:
+Agents and users may install **deductive** rules (`define_rule` tool, `dreams rule add`). A rule derives attributes: its head is a concept, sugar for one rule per attribute, and a derived value joins stored ones under the attribute's pick. Rules are stored by Dialog under `dialog.rule/*` and sync with the vault. A rule cannot `reduce`, since it stays open to facts arriving; folding belongs to a query (§8.3). Seeded rules:
 
 - `dreams.note/backlink`: derived from `dreams.note/link`, so queries can read backlinks as an attribute.
 - `dreams.daily/date`: notes whose path is a date (`YYYY-MM-DD.md`), with the path as the date.
@@ -235,13 +244,14 @@ Seeding installs each one that isn't installed yet.
 
 The vault has to hold kinds of things nobody planned for, such as recipes, people, or claims from papers, without a schema migration. Three pieces cover the path from an ad-hoc fact to a named concept:
 
-1. **Invent.** An agent asserts facts in a new relation with `transact` or `put_note(fields)`. No definition is needed, because Dialog accepts any assertion.
-2. **Discover.** `describe` lists every relation in use. A relation that no concept declares is reported as `undeclared`, with the value types seen and a `multi` flag that is true when some entity holds more than one value. `multi` is what tells the next agent to read the relation with `"pick": "all:"`.
-3. **Name.** Once the shape settles, `define` writes it as a schema note (§5.2). Queries then use it by name (`{"assert": {"concept": "schemas/recipe.yaml"}, …}`, §8.3), and `put_note(concept=…)` validates new entities against it.
+1. **Reuse.** `describe` lists the concepts. An agent writes through one that fits, `note` by default.
+2. **Invent.** Otherwise an agent may assert facts in a new relation with `transact`. No definition is needed, because Dialog accepts any assertion.
+3. **Discover.** `describe` lists every relation in use. A relation that no concept declares is reported as `undeclared`, with the value types seen and a `multi` flag that is true when some entity holds more than one value. `multi` is what tells the next agent to read the relation with `"pick": "all:"`.
+4. **Name.** `define_concept` names the shape (§5.2), reusing existing attributes where they fit. Queries then use it by name (`{"assert": {"concept": "recipe"}, …}`, §8.3), and `put` writes through it.
 
-**Field names.** A built-in concept's field names are its attributes' names. For example, the Run concept's fields are `task`, `started`, `finished`, `exit-code` and so on. A schema note's field names are the keys of its `with`.
+**Field names.** A built-in concept's field names are its attributes' names. For example, the Run concept's fields are `task`, `started`, `finished`, `exit-code` and so on. A named concept's field names are the keys of its `with`.
 
-**Redefining.** Calling `define` again on the same path changes the concept. Entities that lack a newly required field stop matching it; nothing is deleted.
+**Redefining.** Defining a name again changes the concept. Entities that lack a newly required field stop matching it; nothing is deleted.
 
 ---
 
@@ -299,18 +309,20 @@ Dialog's `Importer` trait is only `Stream<Item = Result<Artifact, _>>`. The JSON
 
 ### 7.2 Mapping
 
+A document with a top-level `concept` key is written through that concept (§5.3): its other keys are the concept's fields by name, checked like a `put`. An entity field given as `dreams:///<path>` names the document at that path in the same import, or a note already in the vault. A one-value `text:` field given an array stores it as JSON text (§7.3). The seed documents are written this way. Every other document is untyped, mapped as below and written as it is: a value takes the type of the attribute declared for its relation, if one is, and otherwise the type JSON gives it.
+
 | JSON | Facts |
 |---|---|
 | Object (the top-level document) | One entity: a random `did:key`, or the existing note at that path. |
 | `entity` | The entity to write, when no note has the path yet. `export` writes it, so a re-import keeps ids. |
-| A key that names a domain (`dreams.task`, `me.recipes`), holding an object | Each of its keys `k` is `<that domain>/k`. This is the shape `export` and `get_note` write. |
+| A key that names a domain (`dreams.task`, `me.recipes`), holding an object | Each of its keys `k` is `<that domain>/k`. This is the shape `export` and `get` write. |
 | `title`, `content`, `tags` | `dreams.note/title`, `dreams.note/content`, one `dreams.note/tag` per tag. |
 | Other key `k` | `<domain>/<kebab(k)>`. Keys that break Dialog's name rules, or push the selector past 64 bytes, are reported and skipped. They are never silently renamed. |
 | String | `text:`. A string starting `dreams:///` becomes an `entity:` link to the note at that path, resolved in a second pass. Unresolvable ones stay text and are reported. |
 | Number, boolean | The number or boolean value. |
 | `null` | No fact. Absence is how Dialog says null. |
 | Array of scalars | One fact per element, and the attribute is declared `all:`. Order and duplicates are lost, which is right for tags and sets. |
-| Array that must keep its order | One `text:` value holding the array as JSON (§7.3), when the target concept marks the field ordered. |
+| Array that must keep its order | One `text:` value holding the array as JSON (§7.3), when the relation is declared `text:` with one value. |
 | Nested object | A child entity linked by `entity:`. Its keys go under the domain `<domain>.<kebab(k)>`. Its id is content-derived from `(parent entity, key)` (`EntityExt::of`), so re-imports and edits update the same child. |
 | Array of objects | Child entities with ids derived from `(parent, key, index)`, linked from the parent with `all:`. Each child carries `<domain>.<kebab(k)>/index` (`natural:`) so that export restores the order. Children nest to any depth, until a relation name passes 64 bytes; that key is reported. Arrays that mix objects, arrays and values are reported and skipped. |
 
@@ -341,14 +353,16 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 
 | Tool | Input | Output |
 |---|---|---|
-| `describe` | optional `domain` prefix | Attributes in use, each with its full descriptor (`the`, `as`, `pick`, `description`) and a fact count. Relations no concept declares are marked `undeclared`, with the value types seen and `multi` (some entity has more than one value). Also concepts (built-ins and schema notes) by name and in formal notation, and installed rules with their descriptions, quarantined rules flagged. |
-| `query` | `rule` (formal notation, JSON), optional `cursor` | Rows as JSON objects keyed by the head's field names. Read-only, with a 5 s timeout. |
+| `describe` | optional `domain` prefix | `concepts`: every concept, built-in or named, by name, with its description. `attributes`: every attribute in use, with its full descriptor (`the`, `as`, `pick`, `description`) and a fact count, and every attribute a rule derives (`derived`). Relations no concept declares are marked `undeclared`, with the value types seen and `multi` (some entity has more than one value). `rules`: installed rules, quarantined ones flagged. |
+| `get_concept` | `name` | The concept in formal notation: `description`, and `with`, its fields. |
+| `query` | `rule` (formal notation, JSON or YAML), optional `cursor` | Rows as JSON objects keyed by the `find` names. Read-only, with a 5 s timeout. |
 | `search` | `q`, optional `tag`, `prefix`, `cursor` | Tantivy hits: entity, path, title, snippet, score (§9). |
-| `get_note` | `path`, `dreams://` URI, or entity | The note as Markdown with YAML frontmatter. Frontmatter holds the dreams fields and every other attribute of the entity, grouped by domain. |
-| `put_note` | `path` or entity; `title`, `content`, `tags`, `fields` (`{the: value}`); optional `concept`, `expect_updated` | The entity. Updates `updated`, `by` and links. |
-| `delete_note` | `path` or entity | Retracts every fact of the entity (§3.5). |
-| `transact` | `assert`: `[{the, of, is}]`, `retract`: `[{the, of, is}]` | Raw facts in one commit. Refused for `dialog.*`, `dreams.deploy/*`, and protected entities (§10.5). |
-| `define` | `rule` or `concept` (formal notation), `path` | Installs a deductive rule, or writes a schema note. |
+| `get` | `path`, `dreams://` URI, or entity; optional `concept` | The stored facts, grouped by domain. With `concept`, the entity as that concept: fields by name, derived values included; an error if it isn't one. |
+| `put` | `concept`; `path` or `entity`; `fields` (by name); optional `expect_updated` | Writes through the concept (§5.3). Updates `updated`, `by` and links. Returns the stored facts. |
+| `delete` | `path` or entity | Retracts every fact of the entity (§3.5). A feed item keeps its feed and key, so a later pull doesn't bring it back. |
+| `transact` | `assert`: `[{the, of, is}]`, `retract`: `[{the, of, is}]` | Raw facts in one commit. Refused for `dialog.*`, `dreams.deploy/*`, attributes dreams maintains, and protected entities (§10.5). |
+| `define_concept` | `name`, `concept` (formal notation) | Names a concept (§5.2). |
+| `define_rule` | `rule` (formal notation) | Installs a deductive rule (§5.4). |
 | `backlinks` | note | Notes that link to it. A canned query, and also a worked example. |
 | `neighbors` | note, `depth` (≤ 2) | The link graph around a note, both directions. |
 | `history` | note, optional `attribute` | Earlier values and when they were superseded (Dialog history). |
@@ -360,7 +374,7 @@ The original JSON bytes are not kept, so import followed by export is faithful t
 
 `search`, `query` and `changes` page like MCP list methods: `cursor` in, `nextCursor` out (absent on the last page), and the server picks the page size (20, 100 and 100). The cursor is opaque; a bad one is error -32602.
 
-That is 20 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
+That is 22 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `get_rev`, `doc_history`, `delete_doc`, `diff_doc_conflicts` and `resolve_doc_conflicts` collapse into the rows above.
 
 MCP **skills** and **prompts** are served as in the spike:
 - skills at `skill://<name>/SKILL.md`;
@@ -369,25 +383,22 @@ MCP **skills** and **prompts** are served as in the spike:
 
 ### 8.3 The `query` tool in detail
 
-`rule` is a Dialog deductive rule in formal notation: `deduce`, `when`, optional `unless` and `reduce`.
+`rule` is a query in formal notation: `find` (variable names), `when`, optional `unless` and `reduce`. Its answer is every binding of the `find` variables. With `deduce` (a concept) in place of `find`, it is a rule, and `query` dry-runs it: the answer is what the rule would derive.
 
 - dreams evaluates it **once, without installing it**.
-- The head's fields are the result columns. By convention they use the scratch domain `dreams.query`, so a one-off query never creates relations that look real.
-dreams adds exactly two pieces of shorthand. Every other part of the input goes to Dialog as is.
-
-- **`find`.** `deduce` may be given as `{"find": ["note", "path"]}`. dreams expands it to a head with `dreams.query/<name>` fields, `as` left open.
 - **Concepts by name.** A premise may be `{"assert": {"concept": "<name>"}, "where": {…}}`.
-  - `<name>` is either a built-in concept name (`note`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or a schema note path (`schemas/recipe.yaml`).
+  - `<name>` is a concept's name as `describe` lists it: a built-in (`note`, `daily`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or a named concept (§5.2).
   - dreams replaces it with the concept's inline `with`, which is the only form formal notation allows.
-  - It is accepted in `query`, `define` and task `when`.
-  - An installed rule stores the expanded form, so it keeps working if the schema note later changes.
-  - Both pieces of shorthand retire if Dialog's abbreviated notation, which can name concepts, gets an expander (§8.4).
+  - It is accepted in `query`, `define_rule` and task `when`.
+  - An installed rule stores the expanded form, so it keeps working if the name later moves.
+  - This shorthand retires if Dialog's abbreviated notation, which can name concepts, gets an expander (§8.4).
+- `"deduce": {"find": [...]}`, the shape earlier versions used, is still read, so saved task queries keep working.
 
 Example: notes tagged `dream`, newest first by path.
 
 ```json
 {
-  "deduce": { "find": ["note", "path", "updated"] },
+  "find": ["note", "path", "updated"],
   "when": [
     { "assert": { "with": { "is": { "the": "dreams.note/tag", "as": "text:", "pick": "all:" } } },
       "where": { "this": { "?": { "name": "note" } }, "is": "dream" } },
@@ -416,15 +427,15 @@ Example: notes tagged `dream`, newest first by path.
 **How it runs** (`src/notation.rs`, against Dialog `v0.4.0-rc.2`):
 1. dreams compiles the descriptor and evaluates the rule's **body** (`DeductiveRule::plan`) as a query whose rows are its raw bindings, without installing anything.
    - Reading the head concept back would be per entity: a head's fields are attributes of `this`, so a row like `(tag, note)` would lose which values went together.
-2. Dialog requires every rule to bind `this`. With `find`, dreams renames the first variable found at a premise's `this` to `this`, and maps it back in the result.
-3. **`reduce` is folded by dreams**, not Dialog. Dialog at this tag refuses `reduce` in a deductive rule. dreams groups rows by the `find` columns that aren't reduced, and folds each group: absent values are skipped, as in SQL.
+2. Dialog evaluates a body under a head that binds `this`. For `find`, dreams writes that head, renaming the first variable found at a premise's `this` to `this`, and maps it back in the result.
+3. **`reduce` is Dialog's fold** (`Reduce::fold`) over the solutions. Dialog refuses `reduce` in an installed rule, which stays open to facts arriving; a query is closed. Rows are grouped by the `find` columns that aren't reduced: absent values are skipped, as in SQL.
 4. Constraints inside a variable (`{"?": {"name": "x", "where": {...}}}`) are refused with a hint, because Dialog parses them but ignores them at this tag. Constraint premises (`==`, `<`, `>=`, `text/like`, …) work.
 
-Installed rules (`define`) cannot `reduce`.
+Installed rules (`define_rule`) cannot `reduce`.
 
 ### 8.4 Notation, YAML and the abbreviated form
 
-`query` and `define` accept formal notation as JSON, or as YAML (the two are one to one).
+`query`, `define_concept` and `define_rule` accept formal notation as JSON, or as YAML (the two are one to one).
 
 Dialog's abbreviated notation (`?var`, `_`, punning) is far easier for an LLM to write. dreams accepts it **as soon as Dialog ships an expander**, and does not write its own. Until then, the skill teaches the formal form. It is verbose, but every field is explicit, so an agent's mistakes are visible.
 
@@ -534,10 +545,10 @@ The spike's no-self-wake rule becomes a filter: rows whose entities' latest `by`
 ### 10.5 Protected entities
 
 These carry over from the spike:
-- Seeded runners, seeded schema notes, run receipts and versions are read-only over MCP. `doc resolve --auto` runs the seeded runners without a deploy, so an agent must not be able to rewrite them.
+- Seeded runners, run receipts and versions are read-only over MCP. `doc resolve --auto` runs the seeded runners without a deploy, so an agent must not be able to rewrite them.
 - Agents may create new runners, because nothing runs until a person deploys it.
 
-dreams marks protected entities with `dreams.note/protected = true`. A version is protected because it has `dreams.version/source`. `transact`, `put_note` and `delete_note` refuse to touch them over MCP. The CLI can, with `--force`.
+dreams marks protected entities with `dreams.note/protected = true`. A version is protected because it has `dreams.version/source`. `transact`, `put` and `delete` refuse to touch them over MCP. The CLI can, with `--force`.
 
 ### 10.6 Receipts, leases and the daemon
 
@@ -644,7 +655,7 @@ dreams peer add alice /shared/alice-public
 | `dreams:///notes/x.md` | This vault, path `notes/x.md` |
 | `dreams://alice/notes/x.md` | Petname `alice`, its replica, then the note whose `dreams.note/path` is `notes/x.md` |
 
-`get_note` and `note get` take either. `query`, `describe` and `search` take an optional `vault` (a petname). A `[[dreams://alice/…]]` link in content becomes a `dreams.note/xlink` fact, not a dangling link.
+`get` and `note get` take either. `query`, `describe` and `search` take an optional `vault` (a petname). A `[[dreams://alice/…]]` link in content becomes a `dreams.note/xlink` fact, not a dangling link.
 
 Queries do **not** join across vaults. Each query runs against one repository. An agent that wants to relate Alice's notes to mine queries both and writes notes that link with `dreams://` URIs.
 
@@ -744,7 +755,7 @@ Global flags: `--vault` (env `DREAMS_VAULT`) and `--json`. `--actor` is gone; th
 
 ## 16. Milestones
 
-1. **Substrate.** Vault and local repositories, the note model, built-in concepts, `import`/`export`, Tantivy search, and the MCP tools `describe`, `query`, `search`, `get_note`, `put_note`, `delete_note`, `transact`, `define`, `backlinks`, `neighbors` and `history`. Also the `dreams` skill with worked examples.
+1. **Substrate.** Vault and local repositories, the note model, built-in concepts, `import`/`export`, Tantivy search, and the MCP tools `describe`, `get_concept`, `query`, `search`, `get`, `put`, `delete`, `transact`, `define_concept`, `define_rule`, `backlinks`, `neighbors` and `history`. Also the `dreams` skill with worked examples.
    - *Done when:* an imported vault can be explored by Claude Code over MCP using only `describe` and `query`.
 2. **Dreaming.** Runners, tasks with query triggers, deploy confirmation, receipts and leases, the daemon, feeds, skills and prompts, conflicts and resolve.
    - *Done when:* the seeded brief and feed tasks run on the daemon, and a `when` query trigger fires on a dangling link.

@@ -5,13 +5,13 @@ description: "Save a web page as a bookmark: fetch it, summarize it, and tag it.
 ---
 # Bookmarks
 
-A bookmark is one note for one web page. It has the tag `bookmark`, and matches the concept `bookmark`.
+A bookmark is one note for one web page, of the concept `bookmark`. It has the tag `bookmark`.
 
 A bookmark has these fields:
-- `dreams.bookmark/url` is the address of the page, as the user gave it.
+- `url` is the address of the page, as the user gave it.
 - `title` is the title of the page.
 - `content` is a short summary of the page, then the notes from the user.
-- `tags` contains `bookmark` and some topic tags.
+- `tag` contains `bookmark` and some topic tags.
 
 ## Make the path
 
@@ -36,20 +36,20 @@ Examples:
 1. Make the path from the URL.
 2. Get the page with your web fetch tool. Find its title and read its text. If you cannot get the page, use the URL as the title, and tell the user.
 3. Write the summary: two to five sentences or bullets in Markdown about what the page says.
-4. Call `get_note` with the path.
-5. If the note is not found, create it. Call `put_note` with `path`, `concept` set to `bookmark`, `title`, `content`, `tags`, and `fields` set to `{"dreams.bookmark/url": "<url>"}`.
+4. Call `get` with the path and `concept` set to `bookmark`.
+5. If the note is not found, create it. Call `put` with `concept` set to `bookmark`, `path`, and `fields` with `url`, `title`, `content` and `tag`.
    - `content` is the summary. If the user gave notes, add `\n\n## Notes\n\n` and then the notes.
-   - `tags` is `bookmark` and one to five topic tags. Write tags in lowercase, with `-` between words. Use tags that other bookmarks use when they fit. To see them, call `search` with no `q` and `tag` set to `bookmark`.
-6. If the note is found, update it. Call `put_note` with `path`, `expect_updated` set to the note's `updated`, and:
-   - `title`, and `fields` with the new URL.
+   - `tag` is `bookmark` and one to five topic tags. Write tags in lowercase, with `-` between words. Use tags that other bookmarks use when they fit. To see them, call `search` with no `q` and `tag` set to `bookmark`.
+6. If the note is found, update it. Call `put` with `concept` set to `bookmark`, `path`, `expect_updated` set to the note's `updated`, and `fields` with:
+   - `title` and `url`.
    - `content`: replace the summary with the new summary. Keep the `## Notes` section. Add the new notes to the end of it, with one empty line between notes.
-   - `tags`: the old tags, and new topic tags if they fit. Make sure that it contains `bookmark`.
-7. If `put_note` fails because the note is stale, the bookmark changed after you read it. Go back to step 4.
+   - `tag`: the old tags, and new topic tags if they fit. Make sure that it contains `bookmark`.
+7. If `put` fails because the note is stale, the bookmark changed after you read it. Go back to step 4.
 8. Tell the user the title, the tags, and the path.
 
 ## Find bookmarks
 
-- To find the bookmark for a URL, make the path from the URL. Then call `get_note` with the path.
+- To find the bookmark for a URL, make the path from the URL. Then call `get` with the path.
 - To list bookmarks, call `search` with no `q` and `tag` set to `bookmark`. The newest changes come first.
 - To list the bookmarks from one site, make the origin slug from its URL. Then call `search` with no `q` and `prefix` set to `bookmarks/<origin-slug>/`.
 - To find bookmarks about a subject, call `search`. It searches the title, content, and tags. It does not search the URL.

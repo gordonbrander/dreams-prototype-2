@@ -96,7 +96,7 @@ A few ideas explain most of dreams.
 
 **Writes always land.** There are no revision numbers to send back, and no "stale write" errors. If two devices change the same value without seeing each other, a sync keeps both values, and dreams shows that as a [conflict](#conflicts) for you or an agent to settle.
 
-**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of relations is a *concept*. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
+**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of fields over attributes is a *concept*: a lens, so one entity can be a task and a note at once. Concepts share attributes: `title` is `dreams.note/title` in every concept that has one. Writes go through a concept, which checks them. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
 
 **Two repositories.** `vault` holds everything that syncs. `local` holds what belongs to one device: which tasks run here, their schedules and leases, and the remotes. `local` never syncs.
 
@@ -180,11 +180,13 @@ me.recipes:
 EOF
 ```
 
-When the shape settles, name it. A *schema note* is a note under `schemas/`, with the tag `schema`, whose content is a concept in Dialog's notation:
+When the shape settles, name it: a concept, in Dialog's notation. Reuse attributes that exist (here note's `path` and `title`), so search and other concepts read them too:
 
 ```yaml
 description: A recipe
 with:
+  path: {the: dreams.note/path, as: "text:", description: Where the note lives}
+  title: {the: dreams.note/title, as: "text:", description: The dish, optional: true}
   servings:
     the: me.recipes/servings
     as: "natural:"
@@ -194,20 +196,24 @@ with:
     optional: true
 ```
 
-An agent writes one with the `define` tool. From then on, queries can use the concept by name (`{"concept": "schemas/recipe.yaml"}`), and `put_note` with `concept` refuses notes that lack a required field. Entities that do not fit simply do not match. Nothing is migrated or deleted.
+```
+dreams concept define recipe recipe.yaml
+```
 
-`dreams describe` is the map of the vault. It lists every relation in use with its type, pick, and count; every concept; and every installed rule. A relation that no concept declares is marked `undeclared`, with the types seen and `multi: true` when some entity holds more than one value. Agents call it before they write, so that the same kind of thing does not get two names.
+Agents do the same with the `define_concept` tool. The name is a fact on the concept's own entity (`concept:<hash>` of its attributes), so it syncs like any other. From then on, queries can use the concept by name (`{"concept": "recipe"}`), and `put` with `concept: recipe` writes only its fields, checks their types, and refuses a write that leaves out a required field. A field over a relation that another concept already declares must read it the same way (type and pick), so one relation means one thing. Entities that do not fit simply do not match. Nothing is migrated or deleted.
+
+`dreams describe` is the map of the vault. It lists every concept by name and description; every relation in use with its type, pick, and count, and every relation a rule derives; and every installed rule. A relation that no concept declares is marked `undeclared`, with the types seen and `multi: true` when some entity holds more than one value. Agents call it before they write, so that the same kind of thing does not get two names.
 
 By convention, use the domain the person names. If there is none, use `me.<kind>`, such as `me.recipes`. Do not write in `dialog.*` (Dialog's own) or `dreams.*` (dreams'), except through the dreams tools.
 
 ## Asking questions: queries
 
-`dreams query FILE` (or `-` for stdin) runs a Datalog rule in Dialog's *formal notation*, as JSON or YAML. It runs once and installs nothing. The result is one JSON object per row.
+`dreams query FILE` (or `-` for stdin) runs a Datalog query in Dialog's *formal notation*, as JSON or YAML. It runs once and installs nothing. The result is one JSON object per row: every binding of the `find` variables.
 
 Notes with a dangling link, and their paths:
 
 ```yaml
-deduce: {find: [note, path, target]}
+find: [note, path, target]
 when:
   - assert: {with: {is: {the: dreams.note/dangling, as: "text:", pick: "all:"}}}
     where: {this: {"?": {name: note}}, is: {"?": {name: target}}}
@@ -222,10 +228,11 @@ dreams query dangling.yaml
 
 Each premise under `when` matches facts of one relation. `{"?": {"name": "note"}}` is a variable. A variable used in two premises joins them. A plain value, such as `is: health`, filters.
 
-dreams adds two shorthands, and passes everything else to Dialog as it is:
+dreams passes the premises to Dialog as they are, with one shorthand:
 
-- `deduce: {find: [a, b]}` names the result columns.
-- `{assert: {concept: task}, where: {…}}` matches a whole concept: a built-in name (`note`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or a schema note path.
+- `{assert: {concept: task}, where: {…}}` matches a whole concept by name: a built-in (`note`, `daily`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or one defined in the vault.
+
+With `deduce` (a concept) in place of `find`, a query dry-runs a rule: it returns what the rule would derive.
 
 Queries can also use `unless` (negation), comparisons (`==`, `<`, `>=`, `text/like`), and `reduce` (`count`, `count-distinct`, and so on). They time out after 5 seconds, and return 100 rows unless you pass `--limit`.
 
@@ -272,19 +279,21 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 | `describe` | The map: relations in use, concepts, rules. Start here. |
 | `query` | A Datalog rule in formal notation, run once, read-only. |
 | `search` | Full-text search, with `tag`, `prefix`. |
-| `get_note` | A note by path, `dreams://` URI, or entity, as Markdown with frontmatter. |
-| `put_note` | Create or update by `path` or `entity`: `title`, `content`, `tags`, `fields` (`{relation: value}`). Optional `concept` validates; optional `expect_updated` refuses the write if the note changed since you read it. |
-| `delete_note` | Retract every fact of a note. |
-| `transact` | Assert and retract raw facts in one commit. |
-| `define` | Write a concept as a schema note, or install a rule. |
+| `get_concept` | A concept's fields, each an attribute. |
+| `get` | An entity by path, `dreams://` URI, or entity: its stored facts, or with `concept`, its fields by name (derived ones too). |
+| `put` | Write through a `concept` (`note` for a plain note): `fields` by name, checked. Finds by `path` or `entity`, or creates. Optional `expect_updated` refuses the write if it changed since you read it. |
+| `delete` | Retract every fact of an entity. |
+| `transact` | Assert and retract raw facts in one commit, for facts no concept covers. |
+| `define_concept` | Name a new kind of thing. |
+| `define_rule` | Install a rule that derives attributes. |
 | `backlinks`, `neighbors` | The link graph around a note. |
 | `history` | Every value a note's relations have held. |
 | `changes` | Notes updated since a time. |
-
-`search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
 | `list_conflicts`, `resolve_conflict` | See [Conflicts](#conflicts). |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | See [Dreaming](#dreaming-scheduled-tasks). |
 | `feed`, `pull_feeds` | See [Feeds](#feeds). |
+
+`search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
 
 `query`, `describe`, and `search` take an optional `vault`: the petname of a vault you follow.
 
