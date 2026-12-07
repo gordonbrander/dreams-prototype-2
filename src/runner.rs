@@ -15,7 +15,6 @@ use tokio::io::AsyncWriteExt;
 use dialog_query::Query;
 
 use crate::error::{Error, Result};
-use crate::note;
 use crate::text::truncate_bytes;
 use crate::vault::Vault;
 
@@ -40,7 +39,7 @@ pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Runner>> {
 
 /// The runner at `href`, checked.
 pub async fn load(vault: &Vault, href: &str) -> Result<Runner> {
-    let entity = note::resolve(vault, href).await?;
+    let entity = crate::entity::resolve(vault, href).await?;
     let r = of(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not a runner")))?;
     r.check()?;
     Ok(r)

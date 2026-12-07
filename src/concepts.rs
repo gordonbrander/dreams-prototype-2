@@ -19,6 +19,8 @@ pub mod feed_item;
 pub mod skill;
 pub mod prompt;
 pub mod bookmark;
+pub mod concept;
+pub mod daily;
 pub mod deploy;
 
 pub use note::Note;
@@ -30,6 +32,7 @@ pub use feed_item::FeedItem;
 pub use skill::Skill;
 pub use prompt::Prompt;
 pub use bookmark::Bookmark;
+pub use daily::Daily;
 
 fn notation<C: Descriptor<ConceptDescriptor>>() -> Json {
     serde_json::to_value(C::descriptor()).expect("a concept descriptor serializes")
@@ -49,6 +52,8 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
         ("skill", notation::<Skill>()),
         ("prompt", notation::<Prompt>()),
         ("bookmark", notation::<Bookmark>()),
+        ("daily", notation::<Daily>()),
+        ("concept", notation::<concept::Definition>()),
     ]
 }
 
@@ -61,14 +66,14 @@ pub fn attribute(the: &str) -> Option<Json> {
     builtins().into_iter().find_map(|(_, c)| c["with"].as_object()?.values().find(|a| a["the"] == the).cloned())
 }
 
-/// The value type a relation is declared with, if any.
-pub fn type_of(the: &str) -> Option<String> {
-    attribute(the).and_then(|a| a["as"].as_str().map(str::to_string))
-}
-
-/// Whether a relation is declared `all:`.
-pub fn is_many(the: &str) -> bool {
-    attribute(the).is_some_and(|a| a["pick"] == "all:")
+/// The pick a relation is declared with by a built-in: `last:` when none.
+pub fn pick(the: &str) -> dialog_artifacts::Pick {
+    match attribute(the).and_then(|a| a["pick"].as_str().map(str::to_string)).as_deref() {
+        Some("all:") => dialog_artifacts::Pick::All,
+        Some("max:") => dialog_artifacts::Pick::Max,
+        Some("min:") => dialog_artifacts::Pick::Min,
+        _ => dialog_artifacts::Pick::Last,
+    }
 }
 
 #[cfg(test)]
@@ -80,17 +85,33 @@ mod tests {
         for (name, c) in builtins() {
             serde_json::from_value::<ConceptDescriptor>(c).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        assert_eq!(type_of("dreams.note/link").as_deref(), Some("entity:"));
-        assert_eq!(type_of("dreams.run/exit-code").as_deref(), Some("integer:64"));
-        assert_eq!(type_of("dreams.feed/limit").as_deref(), Some("natural:64"));
+        assert_eq!(attribute("dreams.note/link").unwrap()["as"], "entity:");
+        assert_eq!(attribute("dreams.run/exit-code").unwrap()["as"], "integer:64");
         assert_eq!(attribute("dreams.note/updated").unwrap()["pick"], "max:");
-        assert!(is_many("dreams.note/tag"));
-        assert!(!is_many("dreams.note/title"));
+        assert_eq!(pick("dreams.note/tag"), dialog_artifacts::Pick::All);
+        assert_eq!(pick("dreams.note/title"), dialog_artifacts::Pick::Last);
         let task = builtin("task").unwrap();
         assert_eq!(task["with"]["runner"]["the"], "dreams.task/runner");
         assert_eq!(task["with"]["when"]["optional"], true);
         assert!(task["with"]["prompt"].get("optional").is_none());
         assert_eq!(builtin("feed").unwrap()["with"]["item-selector"]["the"], "dreams.feed/item-selector");
+    }
+
+    /// A relation is one attribute: every built-in that reads it reads it
+    /// with the same type and pick.
+    #[test]
+    fn every_relation_is_declared_once() {
+        let mut seen: std::collections::BTreeMap<String, (Json, Json)> = Default::default();
+        for (name, c) in builtins() {
+            for a in c["with"].as_object().unwrap().values() {
+                let reading = (a["as"].clone(), a.get("pick").cloned().unwrap_or(Json::Null));
+                let the = a["the"].as_str().unwrap().to_string();
+                if let Some(first) = seen.get(&the) {
+                    assert_eq!(first, &reading, "{name} reads {the} differently");
+                }
+                seen.insert(the, reading);
+            }
+        }
     }
 
     /// The attribute names the code writes and reads by string are the
@@ -121,23 +142,6 @@ mod tests {
             (crate::task::SOURCE, version::Source::the().to_string()),
             (crate::runner::COMMAND, runner::Command::the().to_string()),
             (crate::runner::TIMEOUT, runner::Timeout::the().to_string()),
-            (crate::feed::URL, feed::Url::the().to_string()),
-            (crate::feed::INSTRUCTIONS, feed::Instructions::the().to_string()),
-            (crate::feed::INCLUDE, feed::Include::the().to_string()),
-            (crate::feed::EXCLUDE, feed::Exclude::the().to_string()),
-            (crate::feed::ITEM_SELECTOR, feed::ItemSelector::the().to_string()),
-            (crate::feed::LINK_SELECTOR, feed::LinkSelector::the().to_string()),
-            (crate::feed::TITLE_SELECTOR, feed::TitleSelector::the().to_string()),
-            (crate::feed::DATE_SELECTOR, feed::DateSelector::the().to_string()),
-            (crate::feed::SUMMARY_SELECTOR, feed::SummarySelector::the().to_string()),
-            (crate::feed::LIMIT, feed::Limit::the().to_string()),
-            (crate::feed::FORCE_SCRAPE, feed::ForceScrape::the().to_string()),
-            (crate::feed::ETAG, feed::Etag::the().to_string()),
-            (crate::feed::LAST_MODIFIED, feed::LastModified::the().to_string()),
-            (crate::feed::FAILURES, feed::Failures::the().to_string()),
-            (crate::feed::RETRY_AFTER, feed::RetryAfter::the().to_string()),
-            (crate::feed::ITEM_FEED, feed_item::Feed::the().to_string()),
-            (crate::feed::ITEM_KEY, feed_item::Key::the().to_string()),
         ] {
             assert_eq!(constant, the);
         }

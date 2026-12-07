@@ -1,4 +1,6 @@
-//! `describe` (SPEC §8.2): the map an agent reads before it writes a query.
+//! `describe` (SPEC §8.2): the map of the vault. The concepts by name and
+//! description, every attribute in use (and every one a rule derives), and
+//! the installed rules.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -6,23 +8,16 @@ use dialog_artifacts::{ArtifactSelector, Entity, Value};
 use dialog_query::{ConceptDescriptor, ConceptQuery, DeductiveRule, Parameters, Term};
 use serde_json::{Value as Json, json};
 
-use crate::concepts;
+use crate::concept;
 use crate::error::Result;
-use crate::markdown;
-use crate::note;
 use crate::value;
 use crate::vault::{self, Vault};
 
-/// Attributes in use, concepts and rules, limited to relations starting with `domain`.
+/// Concepts, attributes in use or derived, and rules; attributes limited to
+/// relations starting with `domain`.
 // ponytail: scans every claim; cache counts beside the search index if vaults get big.
 pub async fn describe(vault: &Vault, domain: Option<&str>) -> Result<Json> {
     let prefix = domain.unwrap_or("");
-    let schemas = schema_notes(vault).await?;
-    let declared = |the: &str| {
-        concepts::attribute(the).or_else(|| {
-            schemas.values().find_map(|c| c["with"].as_object()?.values().find(|a| a["the"] == the).cloned())
-        })
-    };
 
     // Per relation: fact count, value types seen, facts per entity.
     type Stats = (usize, BTreeSet<&'static str>, HashMap<Entity, usize>);
@@ -37,54 +32,53 @@ pub async fn describe(vault: &Vault, domain: Option<&str>) -> Result<Json> {
         s.1.insert(value::type_of(&a.is));
         *s.2.entry(a.of).or_default() += 1;
     }
-    let attributes: Vec<Json> = stats
-        .into_iter()
-        .map(|(the, (count, types, per_entity))| {
-            let multi = per_entity.values().any(|n| *n > 1);
-            match declared(&the) {
-                Some(mut d) => {
-                    if let Some(o) = d.as_object_mut() {
-                        o.remove("optional");
-                        o.entry("pick").or_insert(json!("last:"));
-                        o.insert("count".into(), json!(count));
-                    }
-                    d
-                }
-                None => json!({"the": the, "undeclared": true, "types": types, "multi": multi, "count": count}),
-            }
-        })
-        .collect();
+    let mut attributes: Vec<Json> = Vec::new();
+    for (the, (count, types, per_entity)) in stats {
+        let multi = per_entity.values().any(|n| *n > 1);
+        attributes.push(match concept::declared(vault, &the).await? {
+            Some(d) => tidy(d, json!(count)),
+            None => json!({"the": the, "undeclared": true, "types": types, "multi": multi, "count": count}),
+        });
+    }
 
-    let mut concepts_out = serde_json::Map::new();
-    for (name, c) in concepts::builtins() {
-        concepts_out.insert(name.into(), c);
-    }
-    for (path, c) in schemas {
-        concepts_out.insert(path, c);
-    }
+    // Attributes rules derive: they read like stored ones, so list them too.
     let (rules, quarantined) = rules(vault).await?;
+    for rule in &rules {
+        for a in rule["deduce"]["with"].as_object().into_iter().flat_map(|w| w.values()) {
+            let Some(the) = a["the"].as_str() else { continue };
+            if !the.starts_with(prefix) {
+                continue;
+            }
+            match attributes.iter_mut().find(|x| x["the"] == the) {
+                Some(x) => x["derived"] = json!(true),
+                None => {
+                    let mut d = tidy(a.clone(), Json::Null);
+                    d["derived"] = json!(true);
+                    attributes.push(d);
+                }
+            }
+        }
+    }
+
     Ok(json!({
+        "concepts": concept::names(vault).await?,
         "attributes": attributes,
-        "concepts": concepts_out,
         "rules": rules,
         "quarantined": quarantined,
     }))
 }
 
-/// Schema notes: notes under `schemas/` whose content is a concept.
-pub async fn schema_notes(vault: &Vault) -> Result<BTreeMap<String, Json>> {
-    let mut out = BTreeMap::new();
-    let paths = vault.claims(ArtifactSelector::new().the(vault::relation(note::PATH)?).is_starting_with("schemas/")).await?;
-    for a in paths {
-        let Some(path) = value::text(&a.is) else { continue };
-        let content = vault.values(&a.of, note::CONTENT).await?;
-        if let Some(c) = content.first().and_then(value::text).and_then(|t| markdown::yaml_to_map(t).ok())
-            && c.contains_key("with")
-        {
-            out.insert(path.to_string(), Json::Object(c));
+/// An attribute as `describe` lists it: its pick spelled out, its count of
+/// stored facts when it has any.
+fn tidy(mut d: Json, count: Json) -> Json {
+    if let Some(o) = d.as_object_mut() {
+        o.remove("optional");
+        o.entry("pick").or_insert(json!("last:"));
+        if !count.is_null() {
+            o.insert("count".into(), count);
         }
     }
-    Ok(out)
+    d
 }
 
 /// Installed rules in formal notation, and the ones Dialog set aside.
@@ -110,25 +104,4 @@ async fn rules(vault: &Vault) -> Result<(Vec<Json>, Vec<String>)> {
         .map(|rows| rows.iter().map(|r| r.entity().to_string()).collect())
         .unwrap_or_default();
     Ok((rules, quarantined))
-}
-
-/// Write `concept` as a schema note at `path` (SPEC §5.2).
-pub async fn define_concept(vault: &Vault, path: &str, concept: &Json) -> Result<Entity> {
-    let concept = crate::notation::parse(concept)?;
-    if !path.starts_with("schemas/") {
-        return Err(crate::error::Error::invalid("a schema note's path starts with schemas/"));
-    }
-    serde_json::from_value::<ConceptDescriptor>(Json::Object(concept.clone())).map_err(|e| {
-        crate::error::Error::query(format!("not a concept: {e}"), Some("a concept has `description` and `with`, a map of attributes"))
-    })?;
-    let content = serde_yaml_ng::to_string(&concept).map_err(|e| crate::error::Error::invalid(e.to_string()))?;
-    let title = concept.get("description").and_then(Json::as_str).map(str::to_string);
-    let put = note::Put {
-        path: Some(path.into()),
-        title,
-        content: Some(content),
-        tags: Some(vec!["schema".into()]),
-        ..Default::default()
-    };
-    note::put(vault, put, false).await
 }

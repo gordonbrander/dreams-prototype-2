@@ -26,7 +26,9 @@ use dialog_query::{Query, Statement};
 use crate::concepts::{self, deploy::{self, Schedule}};
 use crate::error::{Error, Result};
 use crate::notation::{self, MAX_LIMIT};
-use crate::note::{self, Note, Put};
+use crate::concept::{self, Put};
+use crate::entity::{self, Facts};
+use crate::note;
 use crate::runner::{self, Context, Outcome, Runner};
 use crate::text::truncate_bytes;
 use crate::value;
@@ -235,7 +237,7 @@ fn changed(state: Option<&State>, live: Option<&str>) -> bool {
 /// deployed and enabled as it is now.
 pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
     let entities = match href {
-        Some(h) => vec![note::resolve(vault, h).await?],
+        Some(h) => vec![entity::resolve(vault, h).await?],
         None => entities(vault).await?,
     };
     let mut out = Vec::new();
@@ -314,7 +316,7 @@ pub async fn apply(vault: &Vault, plan: &[Deploy]) -> Result<Vec<String>> {
 
 /// Stop running a task on this device. It keeps its rows.
 pub async fn disable(vault: &Vault, href: &str) -> Result<()> {
-    let entity = note::resolve(vault, href).await?;
+    let entity = entity::resolve(vault, href).await?;
     let mut s = state(vault, &entity).await?.ok_or_else(|| Error::invalid(format!("{href} is not deployed here")))?;
     s.enabled = false;
     save(vault, &entity, &s).await
@@ -322,7 +324,7 @@ pub async fn disable(vault: &Vault, href: &str) -> Result<()> {
 
 /// Ask the scheduler to fire a deployed task on its next tick.
 pub async fn request_run(vault: &Vault, href: &str) -> Result<()> {
-    let entity = note::resolve(vault, href).await?;
+    let entity = entity::resolve(vault, href).await?;
     let mut s = state(vault, &entity)
         .await?
         .filter(|s| s.enabled)
@@ -445,7 +447,7 @@ pub async fn evaluate(vault: &Vault, entity: &Entity, now: u64) -> Result<Evalua
 }
 
 async fn evaluate_with(vault: &Vault, watches: &mut Watches, entity: &Entity, now: u64) -> Result<Evaluation> {
-    let note = note::load(vault, entity).await?;
+    let note = entity::load(vault, entity).await?;
     if note.facts.is_empty() {
         return Err(Error::not_found(entity.to_string()));
     }
@@ -644,26 +646,21 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
     }
     let error = (!errors.is_empty()).then(|| errors.join("; "));
     let mut fields = Map::new();
-    fields.insert(RUN_TASK.into(), json!(task.this.to_string()));
+    fields.insert("task".into(), json!(task.this.to_string()));
     if !eval.version.is_empty() {
-        fields.insert(RUN_VERSION.into(), json!(eval.version));
+        fields.insert("version".into(), json!(eval.version));
     }
-    fields.insert("dreams.run/peer".into(), json!(vault.session()));
-    fields.insert("dreams.run/started".into(), json!(pending.started));
-    fields.insert("dreams.run/finished".into(), json!(now_ms()));
-    fields.insert("dreams.run/exit-code".into(), json!(outcome.exit_code));
-    fields.insert("dreams.run/error".into(), json!(error));
-    fields.insert(note::PROTECTED.into(), json!(true));
-    let receipt = Put {
-        path: Some(pending.run.clone()),
-        title: Some(format!("{} run", task.title.as_ref().map_or(&task.path.0, |t| &t.0))),
-        content: Some(content),
-        tags: Some(vec!["run".into()]),
-        fields,
-        concept: Some("run".into()),
-        ..Default::default()
-    };
-    note::put(&agent, receipt, true).await?;
+    fields.insert("peer".into(), json!(vault.session()));
+    fields.insert("started".into(), json!(pending.started));
+    fields.insert("finished".into(), json!(now_ms()));
+    fields.insert("exit-code".into(), json!(outcome.exit_code));
+    fields.insert("error".into(), json!(error));
+    fields.insert("protected".into(), json!(true));
+    fields.insert("title".into(), json!(format!("{} run", task.title.as_ref().map_or(&task.path.0, |t| &t.0))));
+    fields.insert("content".into(), json!(content));
+    fields.insert("tag".into(), json!(["run"]));
+    let receipt = Put { path: Some(pending.run.clone()), fields, ..Default::default() };
+    concept::put(&agent, "run", receipt, true).await?;
     settle(vault, &task.this, &pending, Some(agent.session())).await?;
     Ok(Some(Fired { task: task.path.0.clone(), run: pending.run, exit_code: outcome.exit_code, error }))
 }
@@ -673,7 +670,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool) -> Re
 async fn recover(vault: &Vault, entity: &Entity) -> Result<()> {
     if let Some(s) = state(vault, entity).await?
         && let Some(p) = &s.pending
-        && note::find(vault, &p.run).await?.is_some()
+        && entity::find(vault, &p.run).await?.is_some()
     {
         settle(vault, entity, p, None).await?;
     }
@@ -752,11 +749,11 @@ pub async fn list(vault: &Vault) -> Result<TaskList> {
 }
 
 /// The receipts of a task, newest first.
-pub async fn runs(vault: &Vault, href: &str) -> Result<Vec<Note>> {
-    let entity = note::resolve(vault, href).await?;
+pub async fn runs(vault: &Vault, href: &str) -> Result<Vec<Facts>> {
+    let entity = entity::resolve(vault, href).await?;
     let mut out = Vec::new();
     for run in vault.members(Query::<concepts::Run> { task: entity.into(), ..Default::default() }).await? {
-        out.push(note::load(vault, &run.this).await?);
+        out.push(entity::load(vault, &run.this).await?);
     }
     out.sort_by_key(|n| std::cmp::Reverse(n.path().unwrap_or_default().to_string()));
     Ok(out)

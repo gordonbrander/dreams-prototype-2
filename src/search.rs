@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use dialog_artifacts::{ArtifactSelector, Entity};
+use dialog_artifacts::Entity;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tantivy::collector::TopDocs;
@@ -17,10 +17,10 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
 use crate::error::{Error, Result};
-use crate::note::{self, Note};
+use crate::entity::{self, Facts};
+use crate::note;
 use crate::text::truncate;
-use crate::value;
-use crate::vault::{self, Vault};
+use crate::vault::Vault;
 
 const PREVIEW_CHARS: usize = 150;
 const WRITER_HEAP: usize = 50_000_000;
@@ -97,12 +97,7 @@ impl Search {
     /// changed, or None when another process holds the writer.
     // ponytail: compares every (entity, updated) pair; fine to ~100k notes. Use Dialog's tree diff once it's public.
     pub async fn catch_up(&self, vault: &Vault) -> Result<Option<usize>> {
-        let mut current: HashMap<Entity, u64> = HashMap::new();
-        for a in vault.claims(ArtifactSelector::new().the(vault::relation(vault::UPDATED)?)).await? {
-            let n = value::natural(&a.is).unwrap_or_default();
-            let e = current.entry(a.of).or_default();
-            *e = (*e).max(n);
-        }
+        let current: HashMap<Entity, u64> = entity::updated(vault).await?.into_iter().collect();
         let indexed = self.indexed()?;
         let mut stale: Vec<&Entity> = current.iter().filter(|(e, u)| indexed.get(&e.to_string()) != Some(u)).map(|(e, _)| e).collect();
         let gone: Vec<&String> = indexed.keys().filter(|e| !current.keys().any(|c| &c.to_string() == *e)).collect();
@@ -117,7 +112,7 @@ impl Search {
         stale.sort_by_key(|e| e.to_string());
         for e in &stale {
             writer.delete_term(Term::from_field_text(self.f.entity, &e.to_string()));
-            let n = note::load(vault, e).await?;
+            let n = entity::load(vault, e).await?;
             if n.path().is_some() {
                 writer.add_document(self.document(&n)).map_err(search_error)?;
             }
@@ -130,7 +125,7 @@ impl Search {
         Ok(Some(stale.len() + gone.len()))
     }
 
-    fn document(&self, n: &Note) -> TantivyDocument {
+    fn document(&self, n: &Facts) -> TantivyDocument {
         let f = self.f;
         let mut d = doc!(
             f.entity => n.entity.to_string(),

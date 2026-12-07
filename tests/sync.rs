@@ -1,6 +1,8 @@
 //! Two devices sync through a folder remote (SPEC §12.2).
 
-use dreams::note::{self, CONTENT, Put};
+use dreams::concept;
+use dreams::entity;
+use dreams::note::{self, CONTENT};
 use dreams::peer;
 use dreams::resolve;
 use dreams::vault::Vault;
@@ -15,8 +17,8 @@ impl Drop for Dirs {
     }
 }
 
-fn content(path: &str, text: &str) -> Put {
-    Put { path: Some(path.into()), content: Some(text.into()), ..Default::default() }
+fn content(path: &str, text: &str) -> concept::Put {
+    concept::Put::at(path).field("content", serde_json::json!(text))
 }
 
 /// Run `f` the way the CLI runs commands: on a thread with a large stack.
@@ -44,19 +46,19 @@ async fn sync_and_conflict() {
     let b = Vault::open(&b_dir).await.unwrap();
 
     peer::add_remote(&a, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap();
-    note::put(&a, content("notes/x.md", "one\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/x.md", "one\n"), false).await.unwrap();
     assert!(a.push().await.unwrap());
 
     // B joins with the delegation A leaves in the folder.
     peer::device_add(&a, &b.device()).await.unwrap();
     assert_eq!(peer::add_remote(&b, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap().repository, a.repository());
     assert!(b.pull().await.unwrap());
-    assert_eq!(note::get(&b, "notes/x.md").await.unwrap().text(CONTENT), Some("one\n"));
+    assert_eq!(entity::get(&b, "notes/x.md").await.unwrap().text(CONTENT), Some("one\n"));
 
     // Both edit without seeing each other; A twice.
-    note::put(&a, content("notes/x.md", "one\nfirst from a\n"), false).await.unwrap();
-    note::put(&a, content("notes/x.md", "one\nfrom a\n"), false).await.unwrap();
-    note::put(&b, content("notes/x.md", "one\nfrom b\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/x.md", "one\nfirst from a\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/x.md", "one\nfrom a\n"), false).await.unwrap();
+    concept::put(&b, "note", content("notes/x.md", "one\nfrom b\n"), false).await.unwrap();
     a.push().await.unwrap();
     assert!(b.push().await.is_err(), "B's push is stale");
     b.pull().await.unwrap();
@@ -73,20 +75,20 @@ async fn sync_and_conflict() {
     // A publishes; B follows A's public folder under a petname and links to it.
     let public = base.join("public");
     peer::add_remote(&a, peer::PUBLIC, "origin", public.to_str().unwrap(), None).await.unwrap();
-    note::put(&a, content("notes/hello.md", "hi from a\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/hello.md", "hi from a\n"), false).await.unwrap();
     peer::publish(&a, "notes/hello.md").await.unwrap();
     peer::peer_grant(&a, &b.device()).await.unwrap();
     peer::follow(&b, "alice", public.to_str().unwrap(), None).await.unwrap();
-    let theirs = note::get(&b, "dreams://alice/notes/hello.md").await.unwrap();
+    let theirs = entity::get(&b, "dreams://alice/notes/hello.md").await.unwrap();
     assert_eq!(theirs.text(CONTENT), Some("hi from a\n"));
     let alice = peer::followed(&b, "alice").await.unwrap();
     let index = dreams::search::Search::open_space(&b_dir, &alice.space).unwrap();
     index.catch_up(&alice).await.unwrap();
     let hits = index.search("hi", None, None, 10).unwrap();
     assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["notes/hello.md"]);
-    assert!(note::get(&b, "notes/hello.md").await.is_err(), "unpublished in B's own vault");
-    note::put(&b, content("notes/reply.md", "re [[dreams://alice/notes/hello.md]]\n"), false).await.unwrap();
-    let reply = note::get(&b, "notes/reply.md").await.unwrap();
+    assert!(entity::get(&b, "notes/hello.md").await.is_err(), "unpublished in B's own vault");
+    concept::put(&b, "note", content("notes/reply.md", "re [[dreams://alice/notes/hello.md]]\n"), false).await.unwrap();
+    let reply = entity::get(&b, "notes/reply.md").await.unwrap();
     assert_eq!(reply.texts(note::XLINK), ["dreams://alice/notes/hello.md"]);
     assert!(reply.texts(note::DANGLING).is_empty());
 
@@ -105,11 +107,11 @@ async fn sync_and_conflict() {
     peer::rm_remote(&a, "vault", "origin").await.unwrap();
     assert!(!peer::remotes(&a).await.unwrap().iter().any(|r| r.space == "vault"));
     assert!(peer::rm_remote(&a, "vault", "origin").await.is_err());
-    note::put(&a, content("notes/y.md", "after\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/y.md", "after\n"), false).await.unwrap();
     let report = peer::sync(&a, true).await.unwrap();
     assert!(!report.pushed.contains(&"vault".to_string()), "{report:?}");
     b.pull().await.unwrap();
-    assert!(note::get(&b, "notes/y.md").await.is_err());
+    assert!(entity::get(&b, "notes/y.md").await.is_err());
 
     // Re-adding it elsewhere leaves no trace of the old folder: the same
     // repository is the same Dialog contact, and its old address is gone.
@@ -142,7 +144,7 @@ async fn sync_s3() {
     let b = Vault::open(&base.join("b")).await.unwrap();
 
     peer::add_remote(&a, "vault", "cloud", &location, None).await.unwrap();
-    note::put(&a, content("notes/s3.md", "through a bucket\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/s3.md", "through a bucket\n"), false).await.unwrap();
     assert_eq!(peer::sync(&a, true).await.unwrap().pushed, ["vault"]);
 
     // The delegation travels as a file; B names A's repository.
@@ -151,12 +153,12 @@ async fn sync_s3() {
     peer::add_remote(&b, "vault", "cloud", &location, Some(&a.repository())).await.unwrap();
     let report = peer::sync(&b, true).await.unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(note::get(&b, "notes/s3.md").await.unwrap().text(CONTENT), Some("through a bucket\n"));
+    assert_eq!(entity::get(&b, "notes/s3.md").await.unwrap().text(CONTENT), Some("through a bucket\n"));
 
-    note::put(&b, content("notes/back.md", "from b\n"), false).await.unwrap();
+    concept::put(&b, "note", content("notes/back.md", "from b\n"), false).await.unwrap();
     peer::sync(&b, true).await.unwrap();
     peer::sync(&a, true).await.unwrap();
-    assert!(note::get(&a, "notes/back.md").await.is_ok());
+    assert!(entity::get(&a, "notes/back.md").await.is_ok());
 }
 
 #[test]
@@ -177,7 +179,7 @@ async fn sync_ucan() {
     let b = Vault::open(&base.join("b")).await.unwrap();
 
     peer::add_remote(&a, "vault", "cloud", &location, None).await.unwrap();
-    note::put(&a, content("notes/ucan.md", "through a service\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/ucan.md", "through a service\n"), false).await.unwrap();
     let report = peer::sync(&a, true).await.unwrap();
     assert_eq!(report.pushed, ["vault"], "{report:?}");
 
@@ -186,15 +188,15 @@ async fn sync_ucan() {
     peer::add_remote(&b, "vault", "cloud", &location, Some(&a.repository())).await.unwrap();
     let report = peer::sync(&b, true).await.unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(note::get(&b, "notes/ucan.md").await.unwrap().text(CONTENT), Some("through a service\n"));
+    assert_eq!(entity::get(&b, "notes/ucan.md").await.unwrap().text(CONTENT), Some("through a service\n"));
 
     // A revokes B: the service refuses B from then on, and A still syncs.
     let revoked = peer::revoke(&a, "vault", &b.device()).await.unwrap();
     assert_eq!(revoked[0].outcome, "revoked", "{revoked:?}");
-    note::put(&a, content("notes/after.md", "after the revocation\n"), false).await.unwrap();
+    concept::put(&a, "note", content("notes/after.md", "after the revocation\n"), false).await.unwrap();
     let report = peer::sync(&a, true).await.unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let report = peer::sync(&b, true).await.unwrap();
     assert!(!report.errors.is_empty(), "B is refused: {report:?}");
-    assert!(note::get(&b, "notes/after.md").await.is_err());
+    assert!(entity::get(&b, "notes/after.md").await.is_err());
 }

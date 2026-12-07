@@ -22,30 +22,30 @@ use dialog_query::Query;
 use crate::concepts;
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
-use crate::note::{self, Note, Put};
+use crate::concept::{self, Put};
+use crate::entity;
 use crate::vault::{self, Vault};
 
-pub const URL: &str = "dreams.feed/url";
-pub const INSTRUCTIONS: &str = "dreams.feed/instructions";
-pub const INCLUDE: &str = "dreams.feed/include";
-pub const EXCLUDE: &str = "dreams.feed/exclude";
-pub const ITEM_SELECTOR: &str = "dreams.feed/item-selector";
-pub const LINK_SELECTOR: &str = "dreams.feed/link-selector";
-pub const TITLE_SELECTOR: &str = "dreams.feed/title-selector";
-pub const DATE_SELECTOR: &str = "dreams.feed/date-selector";
-pub const SUMMARY_SELECTOR: &str = "dreams.feed/summary-selector";
-pub const LIMIT: &str = "dreams.feed/limit";
-pub const FORCE_SCRAPE: &str = "dreams.feed/force-scrape";
+// Field names of the feed and feed-item concepts: what feeds write through them.
+pub const URL: &str = "url";
+pub const INSTRUCTIONS: &str = "instructions";
+pub const INCLUDE: &str = "include";
+pub const EXCLUDE: &str = "exclude";
+pub const ITEM_SELECTOR: &str = "item-selector";
+pub const LINK_SELECTOR: &str = "link-selector";
+pub const TITLE_SELECTOR: &str = "title-selector";
+pub const DATE_SELECTOR: &str = "date-selector";
+pub const SUMMARY_SELECTOR: &str = "summary-selector";
+pub const LIMIT: &str = "limit";
+pub const FORCE_SCRAPE: &str = "force-scrape";
 /// The feed's `ETag` at the last pull that wrote its items.
-pub const ETAG: &str = "dreams.feed/etag";
+pub const ETAG: &str = "etag";
 /// The feed's `Last-Modified` at the last pull that wrote its items.
-pub const LAST_MODIFIED: &str = "dreams.feed/last-modified";
+pub const LAST_MODIFIED: &str = "last-modified";
 /// Pulls in a row that failed.
-pub const FAILURES: &str = "dreams.feed/failures";
+pub const FAILURES: &str = "failures";
 /// Unix ms before which a pull of every feed skips this one.
-pub const RETRY_AFTER: &str = "dreams.feed/retry-after";
-pub const ITEM_FEED: &str = "dreams.feed-item/feed";
-pub const ITEM_KEY: &str = "dreams.feed-item/key";
+pub const RETRY_AFTER: &str = "retry-after";
 
 /// Characters in a new item's `description`.
 pub const DESCRIPTION_CHARS: usize = 150;
@@ -386,8 +386,14 @@ pub async fn add(
     // A fixed URL or new options are worth trying at the next pull.
     fields.insert(FAILURES.into(), Json::Null);
     fields.insert(RETRY_AFTER.into(), Json::Null);
-    let put = Put { path: Some(path), title, tags, fields, concept: Some("feed".into()), ..Default::default() };
-    let entity = note::put(vault, put, true).await?;
+    if let Some(t) = title {
+        fields.insert("title".into(), json!(t));
+    }
+    if let Some(t) = tags {
+        fields.insert("tag".into(), json!(t));
+    }
+    let put = Put { path: Some(path), fields, ..Default::default() };
+    let entity = concept::put(vault, "feed", put, true).await?;
     members(vault, Some(entity)).await?.pop().ok_or_else(|| Error::invalid("the feed was written but is not a feed"))
 }
 
@@ -440,7 +446,7 @@ async fn members(vault: &Vault, this: Option<Entity>) -> Result<Vec<Feed>> {
 pub async fn feeds(vault: &Vault, only: Option<&str>) -> Result<Vec<Feed>> {
     match only {
         Some(href) => {
-            let feeds = members(vault, Some(note::resolve(vault, href).await?)).await?;
+            let feeds = members(vault, Some(entity::resolve(vault, href).await?)).await?;
             if feeds.is_empty() {
                 return Err(Error::invalid(format!("{href} is not a feed")));
             }
@@ -461,27 +467,19 @@ pub async fn apply(vault: &Vault, feed: &Feed, drafts: Vec<Draft>) -> Result<Vec
     let mut new = Vec::new();
     for d in drafts {
         let entity = item_entity(&feed.concept.this, &d.key);
-        if !note::load(vault, &entity).await?.values(ITEM_KEY).is_empty() {
+        if is_seen(vault, &entity).await? {
             continue;
         }
         let mut fields = Map::new();
-        fields.insert(ITEM_FEED.into(), json!(feed.concept.this.to_string()));
-        fields.insert(ITEM_KEY.into(), json!(d.key));
-        for (name, v) in [("url", &d.url), ("published", &d.published)] {
+        fields.insert("feed".into(), json!(feed.concept.this.to_string()));
+        fields.insert("key".into(), json!(d.key));
+        for (name, v) in [("url", &d.url), ("published", &d.published), ("title", &d.title), ("content", &d.content)] {
             if let Some(v) = v {
-                fields.insert(format!("dreams.feed-item/{name}"), json!(v));
+                fields.insert(name.into(), json!(v));
             }
         }
-        let put = Put {
-            entity: Some(entity.to_string()),
-            path: Some(d.path.clone()),
-            title: d.title.clone(),
-            content: d.content.clone(),
-            fields,
-            concept: Some("feed-item".into()),
-            ..Default::default()
-        };
-        note::put(vault, put, true).await?;
+        let put = Put { entity: Some(entity.to_string()), path: Some(d.path.clone()), fields, ..Default::default() };
+        concept::put(vault, "feed-item", put, true).await?;
         new.push(NewItem::of(&d, Some(d.path.clone())));
     }
     Ok(new)
@@ -545,7 +543,7 @@ async fn write_fields(vault: &Vault, feed: &Feed, fields: Map<String, Json>) -> 
         return Ok(());
     }
     let put = Put { entity: Some(feed.concept.this.to_string()), fields, ..Default::default() };
-    note::put(vault, put, true).await?;
+    concept::put(vault, "feed", put, true).await?;
     Ok(())
 }
 
@@ -602,9 +600,32 @@ pub async fn pull(vault: &Vault, only: Option<&str>) -> Result<PullReport> {
     Ok(report)
 }
 
-/// Whether `note` is a feed item: deleting it keeps the seen marker.
-pub fn is_item(note: &Note) -> bool {
-    !note.values(ITEM_KEY).is_empty()
+/// The relations that mark a feed item as seen (SPEC §11).
+fn markers() -> [String; 2] {
+    [concepts::feed_item::Feed::the().to_string(), concepts::feed_item::Key::the().to_string()]
+}
+
+/// Whether the item entity was written before: its seen marker is there,
+/// even after the item was deleted.
+async fn is_seen(vault: &Vault, entity: &Entity) -> Result<bool> {
+    Ok(!vault.values(entity, &markers()[1]).await?.is_empty())
+}
+
+/// Delete what an href names. A feed item keeps its feed and key, the
+/// marker that it was seen, so a later pull doesn't bring it back.
+pub async fn delete(vault: &Vault, href: &str, trusted: bool) -> Result<Entity> {
+    let target = entity::resolve(vault, href).await?;
+    if !concept::is(vault, "feed-item", &target).await? {
+        return entity::delete(vault, href, trusted).await;
+    }
+    if entity::load(vault, &target).await?.is_protected() && !trusted {
+        return Err(Error::protected(href));
+    }
+    let keep = markers();
+    let all = vault.claims(dialog_artifacts::ArtifactSelector::new().of(target.clone())).await?;
+    let gone = all.into_iter().filter(|a| !keep.contains(&a.the.to_string()));
+    vault.write(gone.map(dialog_artifacts::Instruction::Retract).collect()).await?;
+    Ok(target)
 }
 
 #[cfg(test)]

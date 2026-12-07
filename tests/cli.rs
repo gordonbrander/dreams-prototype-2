@@ -57,14 +57,14 @@ fn a_note_round_trips_through_put_get_search_and_query() {
 
     let rows = s.json(
         &["query", "-"],
-        r#"{"deduce": {"find": ["n", "missing"]}, "when": [
+        r#"{"find": ["n", "missing"], "when": [
             {"assert": {"with": {"is": {"the": "dreams.note/dangling", "as": "text:", "pick": "all:"}}},
              "where": {"this": {"?": {"name": "n"}}, "is": {"?": {"name": "missing"}}}}]}"#,
     );
     assert_eq!(rows[0]["missing"], "notes/b.md");
 
     // YAML works too.
-    let yaml = "deduce: {find: [n]}\nwhen:\n  - assert: {with: {is: {the: dreams.note/title, as: 'text:'}}}\n    where: {this: {'?': {name: n}}, is: Alpha}\n";
+    let yaml = "find: [n]\nwhen:\n  - assert: {with: {is: {the: dreams.note/title, as: 'text:'}}}\n    where: {this: {'?': {name: n}}, is: Alpha}\n";
     assert_eq!(s.json(&["query", "-"], yaml).as_array().unwrap().len(), 1);
 }
 
@@ -76,7 +76,7 @@ fn errors_are_json_with_a_name() {
     let e: Value = serde_json::from_str(&err).unwrap();
     assert_eq!(e["name"], "not_found");
 
-    let (_, _, err) = s.run(&["query", "-"], r#"{"deduce": {"find": ["x"]}, "when": []}"#);
+    let (_, _, err) = s.run(&["query", "-"], r#"{"find": ["x"], "when": []}"#);
     let e: Value = serde_json::from_str(&err).unwrap();
     assert_eq!(e["name"], "query");
     assert!(e["hint"].is_string(), "{e}");

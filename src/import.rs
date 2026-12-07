@@ -1,10 +1,13 @@
 //! Import and export (SPEC §7): documents in files to facts and back.
 //!
-//! A file's path is its note's path. A document is JSON, YAML, or Markdown
-//! with YAML frontmatter, in the shape `export` and `get_note` write: keys
-//! grouped by domain, with `dreams:///<path>` links. Keys outside a group
-//! go in the import's domain.
+//! A file's path is its entity's path. A document is JSON, YAML, or Markdown
+//! with YAML frontmatter. A document that names its `concept` holds that
+//! concept's fields by name and is written through it, typed and checked.
+//! Any other document is in the shape `export` and `get` write: keys grouped
+//! by domain, with `dreams:///<path>` links; keys outside a group go in the
+//! import's domain, and are written untyped.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use dialog_artifacts::{Entity, Pick, Value};
@@ -15,7 +18,9 @@ use serde_json::{Map, Value as Json, json};
 use crate::concepts;
 use crate::error::{Error, Result};
 use crate::markdown;
-use crate::note::{self, Put};
+use crate::concept;
+use crate::entity::{self, Set};
+use crate::note;
 use crate::value;
 use crate::vault::{self, Vault};
 
@@ -105,9 +110,16 @@ struct Ref {
 pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) -> Result<Vec<FileResult>> {
     let mut results = Vec::new();
     let mut refs = Vec::new();
+    // Every document's entity first, so typed documents can name each other.
+    let mut entities: BTreeMap<String, Entity> = BTreeMap::new();
+    for (path, text) in docs {
+        if let Ok(doc) = parse(path, text) {
+            entities.insert(path.clone(), entity_for(vault, path, &doc, opts).await?);
+        }
+    }
     for (i, (path, text)) in docs.iter().enumerate() {
         let mut result = FileResult { path: path.clone(), entity: None, skipped: vec![], error: None };
-        match import_one(vault, path, text, opts, i, &mut refs, &mut result.skipped).await {
+        match import_one(vault, path, text, opts, &entities, i, &mut refs, &mut result.skipped).await {
             Ok(e) => result.entity = Some(e.to_string()),
             Err(e) => result.error = Some(e.to_string()),
         }
@@ -118,7 +130,7 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
     for r in refs {
         let target = r.href.as_str();
         let current = vault.values(&r.of, &r.the).await?;
-        match note::find(vault, target).await? {
+        match entity::find(vault, target).await? {
             Some(e) if current == [Value::Entity(e.clone())] => {}
             Some(e) => changes.push(vault::assert(&r.of, &r.the, Value::Entity(e), Pick::Last)?),
             None => {
@@ -131,53 +143,125 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
     Ok(results)
 }
 
+/// The entity a document writes: the one at its path, the one it names,
+/// one derived from its path when seeding, or a new one.
+async fn entity_for(vault: &Vault, path: &str, doc: &Map<String, Json>, opts: &Options) -> Result<Entity> {
+    Ok(match (entity::find(vault, path).await?, doc.get("entity").and_then(Json::as_str)) {
+        (Some(e), _) => e,
+        (None, Some(e)) => value::entity(e)?,
+        (None, None) if opts.derive_ids => Entity::of(&("dreams", path)),
+        (None, None) => Entity::new().map_err(Error::dialog)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn import_one(
     vault: &Vault,
     path: &str,
     text: &str,
     opts: &Options,
+    entities: &BTreeMap<String, Entity>,
     file: usize,
     refs: &mut Vec<Ref>,
     skipped: &mut Vec<String>,
 ) -> Result<Entity> {
     let doc = parse(path, text)?;
-    let entity = match (note::find(vault, path).await?, doc.get("entity").and_then(Json::as_str)) {
-        (Some(e), _) => e,
-        (None, Some(e)) => value::entity(e)?,
-        (None, None) if opts.derive_ids => Entity::of(&("dreams", path)),
-        (None, None) => Entity::new().map_err(Error::dialog)?,
+    let entity = match entities.get(path) {
+        Some(e) => e.clone(),
+        None => entity_for(vault, path, &doc, opts).await?,
     };
-    let mut put = Put { path: Some(path.into()), entity: Some(entity.to_string()), ..Default::default() };
+    if let Some(name) = doc.get("concept").and_then(Json::as_str) {
+        return import_typed(vault, path, &entity, name, &doc, entities).await;
+    }
+    let mut raw: BTreeMap<String, Json> = BTreeMap::new();
     let mut children = Vec::new();
     for (key, v) in doc {
         if key == "entity" {
             continue;
         }
         match (key.as_str(), &v) {
-            ("title", Json::String(s)) => put.title = Some(s.clone()),
-            ("content", Json::String(s)) => put.content = Some(s.clone()),
-            ("tags", Json::Array(tags)) => put.tags = Some(tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()),
+            ("title", Json::String(_)) => {
+                raw.insert(note::TITLE.into(), v);
+            }
+            ("content", Json::String(_)) => {
+                raw.insert(note::CONTENT.into(), v);
+            }
+            ("tags", Json::Array(_)) => {
+                raw.insert(note::TAG.into(), v);
+            }
             // dreams' own shape: a group of fields per domain.
             (group, Json::Object(fields)) if is_domain(group) => {
                 for (name, v) in fields {
-                    field(&mut put, &entity, &format!("{group}/{name}"), v, file, refs, &mut children, skipped)?;
+                    field(&mut raw, &entity, &format!("{group}/{name}"), v, file, refs, &mut children, skipped)?;
                 }
             }
             _ => {
                 let the = format!("{}/{}", opts.domain, kebab(&key));
-                field(&mut put, &entity, &the, &v, file, refs, &mut children, skipped)?;
+                field(&mut raw, &entity, &the, &v, file, refs, &mut children, skipped)?;
             }
         }
     }
-    let entity = note::put(vault, put, true).await?;
+    let mut put = entity::Put { path: Some(path.into()), entity: Some(entity.clone()), ..Default::default() };
+    for (the, v) in raw {
+        put.set.insert(the.clone(), untyped(vault, &the, &v).await?);
+    }
+    let entity = entity::put(vault, put, true).await?;
     vault.write(children).await?;
     Ok(entity)
+}
+
+/// The values a document key writes, read as the attribute declared for its
+/// relation when there is one; otherwise as JSON types them.
+async fn untyped(vault: &Vault, the: &str, v: &Json) -> Result<Set> {
+    let declared = concept::declared(vault, the).await?;
+    let as_type = declared.as_ref().and_then(|d| d["as"].as_str().map(str::to_string));
+    let all = declared.as_ref().is_some_and(|d| d["pick"] == "all:") || v.is_array();
+    let mut values = Vec::new();
+    for item in as_list(v) {
+        if !item.is_null() {
+            values.push(value::from_json(&item, as_type.as_deref())?);
+        }
+    }
+    Ok(if all { Set::all(values) } else { Set { values, pick: concepts::pick(the) } })
+}
+
+/// A document that names its concept: its keys are the concept's fields,
+/// written through it. A `dreams:///` link names a document of this import
+/// by its entity, or a note already in the vault by its path.
+async fn import_typed(
+    vault: &Vault,
+    path: &str,
+    entity: &Entity,
+    name: &str,
+    doc: &Map<String, Json>,
+    entities: &BTreeMap<String, Entity>,
+) -> Result<Entity> {
+    let concept = concept::get(vault, name).await?;
+    let link = |v: &Json| match v.as_str().and_then(|s| s.strip_prefix("dreams:///")) {
+        Some(p) => entities.get(p).map_or(json!(p), |e| json!(e.to_string())),
+        None => v.clone(),
+    };
+    let mut put = concept::Put { path: Some(path.into()), entity: Some(entity.to_string()), ..Default::default() };
+    for (key, v) in doc {
+        if ["concept", "entity"].contains(&key.as_str()) {
+            continue;
+        }
+        let attribute = &concept["with"][key];
+        // An ordered list of strings in a one-value text field, like a runner's argv: JSON text (SPEC §7.3).
+        let v = match v {
+            Json::Array(_) if attribute["as"] == "text:" && attribute["pick"] != "all:" => json!(v.to_string()),
+            Json::Array(items) => Json::Array(items.iter().map(link).collect()),
+            v => link(v),
+        };
+        put.fields.insert(key.clone(), v);
+    }
+    concept::put(vault, name, put, true).await
 }
 
 /// Map one key and value onto the write.
 #[allow(clippy::too_many_arguments)]
 fn field(
-    put: &mut Put,
+    raw: &mut BTreeMap<String, Json>,
     of: &Entity,
     the: &str,
     v: &Json,
@@ -192,10 +276,11 @@ fn field(
     }
     match the {
         note::PATH => return Ok(()),
-        note::TITLE => put.title = v.as_str().map(str::to_string),
-        note::CONTENT => put.content = v.as_str().map(str::to_string),
+        note::TITLE | note::CONTENT => {
+            raw.insert(the.into(), v.clone());
+        }
         note::TAG | "dreams.note/tags" => {
-            put.tags = Some(as_list(v).iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+            raw.insert(note::TAG.into(), Json::Array(as_list(v)));
         }
         // Derived again on write.
         note::LINK | note::DANGLING | note::CREATED | vault::UPDATED | vault::BY => {}
@@ -204,9 +289,11 @@ fn field(
             Json::String(s) if s.starts_with("dreams:///") => {
                 refs.push(Ref { of: of.clone(), the: the.into(), href: s.clone(), file })
             }
-            // An ordered list of strings in a text attribute, like a runner's argv: JSON text (SPEC §7.3).
-            Json::Array(_) if concepts::type_of(the).as_deref() == Some("text:") && !concepts::is_many(the) => {
-                put.fields.insert(the.into(), json!(v.to_string()));
+            // An ordered list of strings in a one-value text attribute, like a runner's argv: JSON text (SPEC §7.3).
+            Json::Array(_)
+                if concepts::attribute(the).is_some_and(|a| a["as"] == "text:" && a["pick"] != "all:") =>
+            {
+                raw.insert(the.into(), json!(v.to_string()));
             }
             Json::Object(fields) => {
                 let c = child(of, the, None, fields, children, skipped)?;
@@ -222,7 +309,7 @@ fn field(
                 skipped.push(format!("{the}: lists that mix objects, lists and values are not imported"));
             }
             _ => {
-                put.fields.insert(the.into(), v.clone());
+                raw.insert(the.into(), v.clone());
             }
         },
     }
@@ -292,7 +379,7 @@ async fn inline(vault: &Vault, v: Json, depth: usize) -> Result<Json> {
     Ok(match v {
         Json::String(s) if s.starts_with("did:") && depth < 8 => {
             let Ok(e) = value::entity(&s) else { return Ok(Json::String(s)) };
-            let n = note::load(vault, &e).await?;
+            let n = entity::load(vault, &e).await?;
             if n.facts.is_empty() || n.path().is_some() {
                 return Ok(Json::String(s));
             }
@@ -390,7 +477,7 @@ pub async fn export(vault: &Vault, dir: &Path) -> Result<Vec<FileResult>> {
             if path.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
                 return Err(Error::invalid(format!("{path} cannot be a file path")));
             }
-            let n = note::load(vault, &a.of).await?;
+            let n = entity::load(vault, &a.of).await?;
             let Json::Object(fields) = inline(vault, Json::Object(n.to_json()), 0).await? else { unreachable!("an object") };
             let text = match Path::new(&path).extension().and_then(|e| e.to_str()) {
                 Some("json") => serde_json::to_string_pretty(&fields)? + "\n",

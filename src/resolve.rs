@@ -11,11 +11,12 @@ use dialog_artifacts::history::{Record, Version};
 use dialog_artifacts::{ArtifactSelector, Entity, Value};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as Json};
+use serde_json::Value as Json;
 
 use crate::diff::{self, Edit};
 use crate::error::{Error, Result};
-use crate::note::{self, CONTENT, PATH, Put, TITLE};
+use crate::entity::{self, Set};
+use crate::note::{CONTENT, PATH, TITLE};
 use crate::runner;
 use crate::value::to_json;
 use crate::vault::{self, Vault};
@@ -79,7 +80,7 @@ pub async fn list(vault: &Vault, attributes: &[String]) -> Result<Vec<Conflict>>
 
 /// The conflict on `the` of the note `href`, if it has one.
 pub async fn read(vault: &Vault, href: &str, the: &str) -> Result<Option<Conflict>> {
-    read_entity(vault, &note::resolve(vault, href).await?, the).await
+    read_entity(vault, &entity::resolve(vault, href).await?, the).await
 }
 
 async fn read_entity(vault: &Vault, entity: &Entity, the: &str) -> Result<Option<Conflict>> {
@@ -162,15 +163,18 @@ impl Conflict {
 pub async fn resolve(vault: &Vault, href: &str, the: &str, reply: &Reply, trusted: bool) -> Result<Json> {
     let c = read(vault, href, the).await?.ok_or_else(|| Error::invalid(format!("{href} has no conflict on {the}")))?;
     let value = c.apply(reply)?;
-    let mut put = Put { entity: Some(c.entity.clone()), ..Default::default() };
+    let mut put = entity::Put::of(&crate::value::entity(&c.entity)?);
     match (the, &value) {
-        (CONTENT, Json::String(s)) => put.content = Some(s.clone()),
-        (TITLE, Json::String(s)) => put.title = Some(s.clone()),
         (PATH, Json::String(s)) => put.path = Some(s.clone()),
+        (CONTENT | TITLE, Json::String(s)) => put = put.with(the, Set::text(s.clone())),
         (CONTENT | TITLE | PATH, _) => return Err(Error::invalid(format!("{the} must be text"))),
-        _ => put.fields = Map::from_iter([(the.to_string(), value.clone())]),
+        _ => {
+            let declared = crate::concept::declared(vault, the).await?;
+            let as_type = declared.as_ref().and_then(|d| d["as"].as_str());
+            put = put.with(the, Set { values: vec![crate::value::from_json(&value, as_type)?], pick: crate::concepts::pick(the) });
+        }
     }
-    note::put(vault, put, trusted).await?;
+    entity::put(vault, put, trusted).await?;
     Ok(value)
 }
 

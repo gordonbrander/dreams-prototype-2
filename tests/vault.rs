@@ -1,7 +1,9 @@
 //! Notes, links, queries and validation against a real vault on disk.
 
 use dreams::error::Error;
-use dreams::note::{self, Put};
+use dreams::concept::{self, Put};
+use dreams::entity::{self, Set};
+use dreams::note;
 use dreams::notation::query;
 use dreams::vault::Vault;
 use serde_json::{Value as Json, json};
@@ -22,16 +24,16 @@ impl Drop for Sandbox {
 }
 
 fn put(path: &str) -> Put {
-    Put { path: Some(path.into()), ..Default::default() }
+    Put::at(path)
+}
+
+/// Write a note through the `note` concept.
+async fn note_put(v: &Vault, put: Put) -> dreams::error::Result<dialog_artifacts::Entity> {
+    concept::put(v, "note", put, false).await
 }
 
 async fn write(v: &Vault, path: &str, content: &str, tags: &[&str]) {
-    let input = Put {
-        content: Some(content.into()),
-        tags: Some(tags.iter().map(|t| t.to_string()).collect()),
-        ..put(path)
-    };
-    note::put(v, input, false).await.unwrap();
+    note_put(v, put(path).field("content", json!(content)).field("tag", json!(tags))).await.unwrap();
 }
 
 async fn paths(v: &Vault, rule: Json, column: &str) -> Vec<String> {
@@ -42,7 +44,7 @@ async fn paths(v: &Vault, rule: Json, column: &str) -> Vec<String> {
 }
 
 fn backlinks_to(path: &str) -> Json {
-    json!({"deduce": {"find": ["source", "path"]}, "when": [
+    json!({"find": ["source", "path"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "target"}}, "is": path}},
         {"assert": {"with": {"is": {"the": "dreams.note/link", "as": "entity:", "pick": "all:"}}}, "where": {"this": {"?": {"name": "source"}}, "is": {"?": {"name": "target"}}}},
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "source"}}, "is": {"?": {"name": "path"}}}}]})
@@ -53,9 +55,9 @@ async fn notes_round_trip_and_partial_updates_leave_other_fields_alone() {
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
     write(&v, "notes/a.md", "hello\n", &["x", "y"]).await;
-    note::put(&v, Put { title: Some("A".into()), ..put("notes/a.md") }, false).await.unwrap();
+    note_put(&v, put("notes/a.md").field("title", json!("A"))).await.unwrap();
 
-    let n = note::get(&v, "notes/a.md").await.unwrap();
+    let n = entity::get(&v, "notes/a.md").await.unwrap();
     assert_eq!(n.text(note::CONTENT), Some("hello\n"));
     assert_eq!(n.text(note::TITLE), Some("A"));
     let mut tags = n.texts(note::TAG);
@@ -67,16 +69,16 @@ async fn notes_round_trip_and_partial_updates_leave_other_fields_alone() {
     assert!(md.contains("dreams.note:") && md.ends_with("---\nhello\n"), "{md}");
 
     // Same entity by dreams:/// and by did.
-    let by_uri = note::get(&v, "dreams:///notes/a.md").await.unwrap();
+    let by_uri = entity::get(&v, "dreams:///notes/a.md").await.unwrap();
     assert_eq!(by_uri.entity, n.entity);
-    assert_eq!(note::get(&v, &n.entity.to_string()).await.unwrap().entity, n.entity);
+    assert_eq!(entity::get(&v, &n.entity.to_string()).await.unwrap().entity, n.entity);
 
     // Tags are replaced as a set.
-    note::put(&v, Put { tags: Some(vec!["y".into()]), ..put("notes/a.md") }, false).await.unwrap();
-    assert_eq!(note::get(&v, "notes/a.md").await.unwrap().texts(note::TAG), ["y"]);
+    note_put(&v, put("notes/a.md").field("tag", json!(["y"]))).await.unwrap();
+    assert_eq!(entity::get(&v, "notes/a.md").await.unwrap().texts(note::TAG), ["y"]);
 
-    note::delete(&v, "notes/a.md", false).await.unwrap();
-    assert!(matches!(note::get(&v, "notes/a.md").await, Err(Error::NotFound { .. })));
+    entity::delete(&v, "notes/a.md", false).await.unwrap();
+    assert!(matches!(entity::get(&v, "notes/a.md").await, Err(Error::NotFound { .. })));
 }
 
 #[tokio::test]
@@ -84,18 +86,16 @@ async fn links_survive_renames_and_dangling_links_resolve_when_the_note_appears(
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
     write(&v, "a.md", "see [[b]] and [[c]]", &[]).await;
-    assert_eq!(note::get(&v, "a.md").await.unwrap().texts(note::DANGLING).len(), 2);
+    assert_eq!(entity::get(&v, "a.md").await.unwrap().texts(note::DANGLING).len(), 2);
 
     write(&v, "b.md", "I am b", &[]).await;
-    let a = note::get(&v, "a.md").await.unwrap();
+    let a = entity::get(&v, "a.md").await.unwrap();
     assert_eq!(a.texts(note::DANGLING), ["c"], "b's arrival resolved its dangling link");
     assert_eq!(paths(&v, backlinks_to("b.md"), "path").await, ["a.md"]);
 
     // Rename b: the link is to the entity, so it follows.
-    let b = note::get(&v, "b.md").await.unwrap();
-    note::put(&v, Put { entity: Some(b.entity.to_string()), path: Some("notes/b.md".into()), ..Default::default() }, false)
-        .await
-        .unwrap();
+    let b = entity::get(&v, "b.md").await.unwrap();
+    note_put(&v, Put { entity: Some(b.entity.to_string()), ..put("notes/b.md") }).await.unwrap();
     assert_eq!(paths(&v, backlinks_to("notes/b.md"), "path").await, ["a.md"]);
 }
 
@@ -103,28 +103,29 @@ async fn links_survive_renames_and_dangling_links_resolve_when_the_note_appears(
 async fn protection_staleness_paths_and_validation_are_enforced() {
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
-    let fields = json!({"dreams.note/protected": true}).as_object().unwrap().clone();
-    note::put(&v, Put { fields, ..put("runners/x.json") }, true).await.unwrap();
-    let edit = Put { title: Some("t".into()), ..put("runners/x.json") };
-    assert!(matches!(note::put(&v, edit, false).await, Err(Error::Protected { .. })));
-    assert!(matches!(note::delete(&v, "runners/x.json", false).await, Err(Error::Protected { .. })));
+    let raw = entity::Put::at("runners/x.json").with(note::PROTECTED, Set::one(dialog_artifacts::Value::Boolean(true)));
+    entity::put(&v, raw, true).await.unwrap();
+    let edit = put("runners/x.json").field("title", json!("t"));
+    assert!(matches!(note_put(&v, edit).await, Err(Error::Protected { .. })));
+    assert!(matches!(entity::delete(&v, "runners/x.json", false).await, Err(Error::Protected { .. })));
 
     write(&v, "a.md", "one", &[]).await;
-    let stale = Put { content: Some("two".into()), expect_updated: Some(1), ..put("a.md") };
-    assert!(matches!(note::put(&v, stale, false).await, Err(Error::Stale { .. })));
+    let stale = Put { expect_updated: Some(1), ..put("a.md").field("content", json!("two")) };
+    assert!(matches!(note_put(&v, stale).await, Err(Error::Stale { .. })));
 
     write(&v, "b.md", "", &[]).await;
-    let a = note::get(&v, "a.md").await.unwrap();
-    let clash = Put { entity: Some(a.entity.to_string()), path: Some("b.md".into()), ..Default::default() };
-    assert!(note::put(&v, clash, false).await.is_err(), "two notes can't share a path");
+    let a = entity::get(&v, "a.md").await.unwrap();
+    let clash = Put { entity: Some(a.entity.to_string()), ..put("b.md") };
+    assert!(note_put(&v, clash).await.is_err(), "two notes can't share a path");
 
-    let bad = Put { concept: Some("bookmark".into()), ..put("bookmarks/x.md") };
-    assert!(matches!(note::put(&v, bad, false).await, Err(Error::Validation { .. })));
-    let fields = json!({"dreams.bookmark/url": "https://example.com"}).as_object().unwrap().clone();
-    note::put(&v, Put { concept: Some("bookmark".into()), fields, ..put("bookmarks/x.md") }, false).await.unwrap();
+    assert!(matches!(concept::put(&v, "bookmark", put("bookmarks/x.md"), false).await, Err(Error::Validation { .. })));
+    let ok = put("bookmarks/x.md").field("url", json!("https://example.com"));
+    concept::put(&v, "bookmark", ok, false).await.unwrap();
 
-    let managed = json!({"dreams.note/updated": 5}).as_object().unwrap().clone();
-    assert!(note::put(&v, Put { fields: managed, ..put("a.md") }, false).await.is_err());
+    assert!(note_put(&v, put("a.md").field("updated", json!(5))).await.is_err(), "dreams keeps updated");
+    let err = note_put(&v, put("a.md").field("colour", json!("red"))).await.unwrap_err().to_string();
+    assert!(err.contains("colour") && err.contains("title"), "names the concept's fields: {err}");
+    assert!(note_put(&v, put("a.md").field("title", json!(5))).await.is_err(), "a title is text");
 }
 
 #[tokio::test]
@@ -148,14 +149,14 @@ async fn every_recipe_in_the_dialog_skill_runs() {
 
     let tagged = paths(&v, query_tag("dream"), "path").await;
     assert_eq!(tagged, ["a.md", "notes/sleep.md"]);
-    let counts = query(&v, &json!({"deduce": {"find": ["tag", "count"]}, "when": [
+    let counts = query(&v, &json!({"find": ["tag", "count"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}},
          "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}}],
         "reduce": {"count": {"apply": "count", "of": {"?": {"name": "note"}}}}}), 100).await.unwrap();
     assert!(counts.contains(&json!({"tag": "dream", "count": 2}).as_object().unwrap().clone()), "{counts:?}");
 
     // Dialog's folds, by the names agents use.
-    let fold = |apply: &str| json!({"deduce": {"find": ["tag", "out"]}, "when": [
+    let fold = |apply: &str| json!({"find": ["tag", "out"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}},
          "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "tag"}}}},
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
@@ -169,7 +170,7 @@ async fn every_recipe_in_the_dialog_skill_runs() {
 }
 
 fn query_tag(tag: &str) -> Json {
-    json!({"deduce": {"find": ["note", "path"]}, "when": [
+    json!({"find": ["note", "path"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.note/tag", "as": "text:", "pick": "all:"}}}, "where": {"this": {"?": {"name": "note"}}, "is": tag}},
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}]})
 }
@@ -181,8 +182,8 @@ async fn two_handles_on_one_vault_see_each_others_writes() {
     let b = Vault::open(&s.0).await.unwrap();
     write(&a, "from-a.md", "a", &[]).await;
     write(&b, "from-b.md", "b", &[]).await;
-    assert!(note::get(&a, "from-b.md").await.is_ok());
-    assert!(note::get(&b, "from-a.md").await.is_ok());
+    assert!(entity::get(&a, "from-b.md").await.is_ok());
+    assert!(entity::get(&b, "from-a.md").await.is_ok());
 }
 
 #[tokio::test]
@@ -191,9 +192,7 @@ async fn search_ranks_titles_first_filters_and_catches_up() {
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
     write(&v, "notes/body.md", "a long note about sleep and dreams", &["health"]).await;
-    note::put(&v, Put { title: Some("Sleep".into()), content: Some("rest".into()), ..put("journal/title.md") }, false)
-        .await
-        .unwrap();
+    note_put(&v, put("journal/title.md").field("title", json!("Sleep")).field("content", json!("rest"))).await.unwrap();
     let search = Search::open(&s.0).unwrap();
     assert_eq!(search.catch_up(&v).await.unwrap(), Some(2));
     assert_eq!(search.catch_up(&v).await.unwrap(), Some(0), "nothing changed");
@@ -207,7 +206,7 @@ async fn search_ranks_titles_first_filters_and_catches_up() {
     // A write from another handle shows up after catch-up; a delete disappears.
     let other = Vault::open(&s.0).await.unwrap();
     write(&other, "notes/new.md", "fresh sleep", &[]).await;
-    note::delete(&other, "notes/body.md", false).await.unwrap();
+    entity::delete(&other, "notes/body.md", false).await.unwrap();
     search.catch_up(&v).await.unwrap();
     let listed = search.search("", None, None, 10).unwrap();
     assert_eq!(listed[0].path, "notes/new.md", "empty query lists newest first");
@@ -216,14 +215,16 @@ async fn search_ranks_titles_first_filters_and_catches_up() {
 
 #[tokio::test]
 async fn open_ended_concepts_from_invented_facts_to_rules() {
-    use dreams::describe::{define_concept, describe};
+    use dreams::describe::describe;
     use dreams::notation::define_rule;
     let s = Sandbox::new();
     let v = Vault::open(&s.0).await.unwrap();
 
     // 1. Invent: facts in a new domain, no definition.
-    let fields = json!({"me.recipes/cuisine": "thai", "me.recipes/ingredient": ["rice", "lime"]}).as_object().unwrap().clone();
-    note::put(&v, Put { fields, ..put("recipes/pad-thai.md") }, false).await.unwrap();
+    let raw = entity::Put::at("recipes/pad-thai.md")
+        .with("me.recipes/cuisine", Set::text("thai"))
+        .with("me.recipes/ingredient", Set::all(vec![dialog_artifacts::Value::String("rice".into()), dialog_artifacts::Value::String("lime".into())]));
+    entity::put(&v, raw, false).await.unwrap();
 
     // 2. Discover: describe reports them undeclared, and that ingredient is many-valued.
     let d = describe(&v, Some("me.recipes")).await.unwrap();
@@ -237,19 +238,23 @@ async fn open_ended_concepts_from_invented_facts_to_rules() {
     let recipe = json!({"description": "A recipe", "with": {
         "cuisine": {"description": "Cuisine", "the": "me.recipes/cuisine", "as": "text:"},
         "ingredient": {"description": "One ingredient", "the": "me.recipes/ingredient", "as": "text:", "pick": "all:"}}});
-    define_concept(&v, "schemas/recipe.yaml", &recipe).await.unwrap();
+    concept::define(&v, "recipe", &recipe).await.unwrap();
     let d = describe(&v, Some("me.recipes")).await.unwrap();
-    assert_eq!(d["concepts"]["schemas/recipe.yaml"]["description"], "A recipe");
+    assert_eq!(d["concepts"]["recipe"], "A recipe");
     let ingredient = d["attributes"].as_array().unwrap().iter().find(|a| a["the"] == "me.recipes/ingredient").unwrap().clone();
     assert_eq!(ingredient["pick"], "all:", "declared now");
 
-    let rows = query(&v, &json!({"deduce": {"find": ["r", "i"]}, "when": [
-        {"assert": {"concept": "schemas/recipe.yaml"}, "where": {"this": {"?": {"name": "r"}}, "ingredient": {"?": {"name": "i"}}}}]}), 100)
+    let rows = query(&v, &json!({"find": ["r", "i"], "when": [
+        {"assert": {"concept": "recipe"}, "where": {"this": {"?": {"name": "r"}}, "ingredient": {"?": {"name": "i"}}}}]}), 100)
         .await
         .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    let missing = Put { concept: Some("schemas/recipe.yaml".into()), ..put("recipes/empty.md") };
-    assert!(matches!(note::put(&v, missing, false).await, Err(Error::Validation { .. })));
+    let missing = concept::put(&v, "recipe", put("recipes/empty.md"), false).await.unwrap_err().to_string();
+    assert!(missing.contains("cuisine"), "names the missing field: {missing}");
+    let both = put("recipes/soup.md").field("cuisine", json!("thai")).field("ingredient", json!(["broth", "lime"]));
+    concept::put(&v, "recipe", both, false).await.unwrap();
+    let soup = concept::read(&v, "recipe", &entity::resolve(&v, "recipes/soup.md").await.unwrap()).await.unwrap().unwrap();
+    assert_eq!(soup["ingredient"].as_array().map(Vec::len), Some(2), "{soup:?}");
 
     // 4. Install a rule; its conclusions read like stored facts.
     let rule = json!({
@@ -258,12 +263,13 @@ async fn open_ended_concepts_from_invented_facts_to_rules() {
             {"assert": {"with": {"is": {"the": "me.recipes/cuisine", "as": "text:"}}}, "where": {"this": {"?": {"name": "this"}}, "is": "thai"}},
             {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "this"}}, "is": {"?": {"name": "dish"}}}}]});
     define_rule(&v, &rule).await.unwrap();
-    let thai = query(&v, &json!({"deduce": {"find": ["r", "dish"]}, "when": [
+    let thai = query(&v, &json!({"find": ["r", "dish"], "when": [
         {"assert": {"with": {"is": {"the": "me.recipes.thai/dish", "as": "text:"}}}, "where": {"this": {"?": {"name": "r"}}, "is": {"?": {"name": "dish"}}}}]}), 100)
         .await
         .unwrap();
-    assert_eq!(thai.len(), 1, "{thai:?}");
-    assert_eq!(thai[0]["dish"], "recipes/pad-thai.md");
+    assert_eq!(thai.len(), 2, "{thai:?}");
+    let d = describe(&v, Some("me.recipes.thai")).await.unwrap();
+    assert_eq!(d["attributes"][0]["derived"], true, "{d:#}");
     assert_eq!(describe(&v, None).await.unwrap()["rules"].as_array().unwrap().len(), 1);
 }
 
@@ -281,8 +287,8 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     let report = import(&v, &docs, &Options::default()).await.unwrap();
     assert!(report.iter().all(|r| r.error.is_none()), "{report:?}");
 
-    let task = note::get(&v, "tasks/brief.json").await.unwrap();
-    let runner = note::get(&v, "runners/claude.json").await.unwrap();
+    let task = entity::get(&v, "tasks/brief.json").await.unwrap();
+    let runner = entity::get(&v, "runners/claude.json").await.unwrap();
     let mut relations: Vec<&str> = task.facts.keys().map(String::as_str).collect();
     relations.sort();
     assert_eq!(relations, [
@@ -295,7 +301,7 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     assert_eq!(argv[0], "claude", "argv kept in order as JSON text");
 
     // Keys outside a domain group go in the import's domain, in kebab-case.
-    let inbox = note::get(&v, "tasks/inbox.json").await.unwrap();
+    let inbox = entity::get(&v, "tasks/inbox.json").await.unwrap();
     assert_eq!(inbox.first("dreams.task/runner"), Some(&dialog_artifacts::Value::Entity(runner.entity.clone())));
     assert_eq!(inbox.text("dreams.json/started-at"), Some("x"), "camelCase keys become kebab-case");
     assert!(report[2].skipped.iter().any(|s| s.contains("bad-key!")), "{:?}", report[2].skipped);
@@ -306,7 +312,7 @@ async fn the_brief_task_imports_as_the_facts_in_spec_section_4() {
     let s2 = Sandbox::new();
     let v2 = Vault::open(&s2.0).await.unwrap();
     import(&v2, &read_dir(&out).unwrap(), &Options::default()).await.unwrap();
-    let again = note::get(&v2, "tasks/brief.json").await.unwrap();
+    let again = entity::get(&v2, "tasks/brief.json").await.unwrap();
     assert_eq!(again.entity, task.entity);
     for the in ["dreams.note/title", "dreams.task/every", "dreams.task/prompt", "dreams.task/runner"] {
         assert_eq!(again.facts.get(the), task.facts.get(the), "{the}");
@@ -320,33 +326,33 @@ async fn seeding_is_idempotent_protected_and_convergent() {
     let v = Vault::open(&s.0).await.unwrap();
     let report = seed(&v).await.unwrap();
     assert!(report.iter().all(|r| r.error.is_none() && r.skipped.is_empty()), "{report:#?}");
-    let runner = note::get(&v, "runners/claude.json").await.unwrap();
+    let runner = entity::get(&v, "runners/claude.json").await.unwrap();
     assert!(runner.is_protected());
-    let task = note::get(&v, "tasks/brief.json").await.unwrap();
+    let task = entity::get(&v, "tasks/brief.json").await.unwrap();
     assert_eq!(task.first("dreams.task/runner"), Some(&dialog_artifacts::Value::Entity(runner.entity.clone())));
-    let skill = note::get(&v, "skills/dialog.md").await.unwrap();
+    let skill = entity::get(&v, "skills/dialog.md").await.unwrap();
     assert_eq!(skill.text("dreams.skill/name"), Some("dialog"));
 
-    let before = note::get(&v, "skills/dreams.md").await.unwrap().updated();
+    let before = entity::get(&v, "skills/dreams.md").await.unwrap().updated();
     seed(&v).await.unwrap();
-    assert_eq!(note::get(&v, "skills/dreams.md").await.unwrap().updated(), before, "reseeding writes nothing");
+    assert_eq!(entity::get(&v, "skills/dreams.md").await.unwrap().updated(), before, "reseeding writes nothing");
 
     let s2 = Sandbox::new();
     let v2 = Vault::open(&s2.0).await.unwrap();
     seed(&v2).await.unwrap();
-    assert_eq!(note::get(&v2, "runners/claude.json").await.unwrap().entity, runner.entity, "seeded ids converge");
+    assert_eq!(entity::get(&v2, "runners/claude.json").await.unwrap().entity, runner.entity, "seeded ids converge");
 
     // The seeded rules are installed once, and read like stored facts.
     let rules = dreams::describe::describe(&v, Some("dialog.rule")).await.unwrap()["rules"].as_array().unwrap().len();
     assert_eq!(rules, dreams::seed::rules().len());
     write(&v, "2026-10-18.md", "see [[notes/target.md]]", &[]).await;
     write(&v, "notes/target.md", "", &[]).await;
-    let backlinks = paths(&v, json!({"deduce": {"find": ["source", "path"]}, "when": [
+    let backlinks = paths(&v, json!({"find": ["source", "path"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "t"}}, "is": "notes/target.md"}},
         {"assert": {"with": {"is": {"the": "dreams.note/backlink", "as": "entity:", "pick": "all:"}}}, "where": {"this": {"?": {"name": "t"}}, "is": {"?": {"name": "source"}}}},
         {"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}}, "where": {"this": {"?": {"name": "source"}}, "is": {"?": {"name": "path"}}}}]}), "path").await;
     assert_eq!(backlinks, ["2026-10-18.md"]);
-    let daily = paths(&v, json!({"deduce": {"find": ["n", "date"]}, "when": [
+    let daily = paths(&v, json!({"find": ["n", "date"], "when": [
         {"assert": {"with": {"is": {"the": "dreams.daily/date", "as": "text:"}}}, "where": {"this": {"?": {"name": "n"}}, "is": {"?": {"name": "date"}}}}]}), "date").await;
     assert_eq!(daily, ["2026-10-18.md"]);
 }
@@ -369,7 +375,7 @@ async fn nested_objects_and_lists_of_objects_import_as_children_and_export_back(
     assert!(report[0].skipped.is_empty() && report[0].error.is_none(), "{report:?}");
 
     // The steps are entities in order, queryable by their own attributes.
-    let rows = query(&v, &json!({"deduce": {"find": ["step", "text", "i"]}, "when": [
+    let rows = query(&v, &json!({"find": ["step", "text", "i"], "when": [
         {"assert": {"with": {"is": {"the": "me.recipe/steps", "as": "entity:", "pick": "all:"}}}, "where": {"this": {"?": {"name": "r"}}, "is": {"?": {"name": "step"}}}},
         {"assert": {"with": {"is": {"the": "me.recipe.steps/text", "as": "text:"}}}, "where": {"this": {"?": {"name": "step"}}, "is": {"?": {"name": "text"}}}},
         {"assert": {"with": {"is": {"the": "me.recipe.steps/index", "as": "natural:"}}}, "where": {"this": {"?": {"name": "step"}}, "is": {"?": {"name": "i"}}}}]}), 100).await.unwrap();
@@ -406,16 +412,8 @@ async fn seeded_skills_and_prompts_are_members_of_their_concepts() {
     let prompts = dreams::prompt::list(&v).await.unwrap();
     assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.content.0.is_empty()));
     // Two notes with one name: the newest serves it.
-    let put = dreams::note::Put {
-        path: Some("skills/dreams-copy.md".into()),
-        content: Some("newer".into()),
-        fields: [("dreams.skill/name", "dreams"), ("dreams.skill/description", "copy")]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-            .collect(),
-        ..Default::default()
-    };
-    dreams::note::put(&v, put, true).await.unwrap();
+    let put = Put::at("skills/dreams-copy.md").field("content", json!("newer")).field("name", json!("dreams")).field("description", json!("copy"));
+    concept::put(&v, "skill", put, true).await.unwrap();
     let s = dreams::skill::find(&v, "skill://dreams/SKILL.md").await.unwrap().unwrap();
     assert!(s.text().ends_with("newer"), "{}", s.text());
     let _ = std::fs::remove_dir_all(&dir);

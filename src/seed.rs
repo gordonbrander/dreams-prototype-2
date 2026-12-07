@@ -7,7 +7,8 @@
 
 use crate::error::Result;
 use crate::import::{self, FileResult, Options};
-use crate::note::{self, Put};
+use crate::entity::{self, Set};
+use crate::note;
 use crate::vault::Vault;
 
 /// One seed file: its path, and its text.
@@ -53,13 +54,14 @@ pub async fn seed(vault: &Vault) -> Result<Vec<FileResult>> {
     let docs: Vec<(String, String)> = FILES.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
     let results = import::import(vault, &docs, &Options { derive_ids: true, ..Default::default() }).await?;
     for (path, _) in FILES.iter().filter(|(p, _)| p.starts_with(PROTECTED)) {
-        let n = note::get(vault, path).await?;
+        let n = entity::get(vault, path).await?;
         if !n.is_protected() {
-            let fields = [(note::PROTECTED.to_string(), serde_json::json!(true))].into_iter().collect();
-            note::put(vault, Put { path: Some(path.to_string()), fields, ..Default::default() }, true).await?;
+            let put = entity::Put::at(path).with(note::PROTECTED, Set::one(dialog_artifacts::Value::Boolean(true)));
+            entity::put(vault, put, true).await?;
         }
     }
     install_rules(vault).await?;
+    crate::concept::migrate_schema_notes(vault).await?;
     Ok(results)
 }
 
