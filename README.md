@@ -395,6 +395,8 @@ dreams daemon install --env ~/.dreams.env      # its path goes in the service fi
 
 The deploy shows the request with `$NAME`s unexpanded, and the receipt shows each request's URL as written (`POST https://ntfy.sh → 200`). Agents never see the env file. There is deliberately no `dreams post` command: agents run `dreams` outside their sandbox, so only a deployed task can make a request.
 
+[docs/webhooks.md](docs/webhooks.md) walks through notifications to Slack, Discord, Telegram and ntfy.sh.
+
 ### Receipts, leases, the daemon
 
 Each run writes a receipt note at `runs/<task>/<uuid>.md`: the task, the version that ran (`dreams.run/version`), start and end times, exit code, error, and the agent's last message as content. Receipts sync, so `task runs` shows runs from every device, and `dreams note get <version>` on any device shows exactly what ran.
