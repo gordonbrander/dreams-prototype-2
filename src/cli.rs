@@ -21,7 +21,9 @@ use crate::import::{self, FileResult, Options};
 use crate::mcp;
 use crate::notation;
 use crate::opml;
-use crate::note::{self, Put};
+use crate::concept;
+use crate::entity;
+use crate::note;
 use crate::peer;
 use crate::search::Search;
 use crate::seed;
@@ -71,6 +73,9 @@ enum Command {
     /// Installed deductive rules.
     #[command(subcommand)]
     Rule(RuleCmd),
+    /// Concepts: named kinds of things.
+    #[command(subcommand)]
+    Concept(ConceptCmd),
     /// Import .md, .json and .yaml files under a folder (or one file). A file's relative path is its note's path.
     Import {
         path: PathBuf,
@@ -78,8 +83,14 @@ enum Command {
         #[arg(long, default_value = import::DEFAULT_DOMAIN)]
         domain: String,
     },
-    /// Write every note to a folder, at its path.
-    Export { dir: PathBuf },
+    /// Write every note to a folder, at its path, as a document of the
+    /// concept it was last written through (or note).
+    Export {
+        dir: PathBuf,
+        /// Only this concept's instances, as that concept.
+        #[arg(long)]
+        concept: Option<String>,
+    },
     /// Rebuild the search index.
     Reindex,
     /// Notes updated at or after a time (Unix ms).
@@ -305,8 +316,14 @@ enum NoteCmd {
     /// Create or update the note at PATH from a document in FILE (or stdin):
     /// Markdown with frontmatter, JSON or YAML, by PATH's extension.
     Put { path: String, file: Option<PathBuf> },
-    /// Print a note as Markdown (or JSON with --json).
-    Get { note: String },
+    /// Print a note as a document of the concept it was last written through
+    /// (or note), in its path's format (or JSON with --json).
+    Get {
+        note: String,
+        /// Every fact of the entity, by relation.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Delete a note: retract every fact of its entity.
     Rm {
         note: String,
@@ -363,6 +380,14 @@ enum NoteCmd {
         #[arg(long, default_value = resolve::DEFAULT_RUNNER)]
         runner: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ConceptCmd {
+    /// Print a concept's definition in formal notation.
+    Get { name: String },
+    /// Name a concept, from a file in formal notation (JSON or YAML, or `-`).
+    Define { name: String, file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -524,6 +549,19 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 }
             }
         }
+        Command::Concept(cmd) => {
+            let v = open(&dir, &cli.session).await?;
+            match cmd {
+                ConceptCmd::Get { name } => print_json(out, &concept::get(&v, &name).await?)?,
+                ConceptCmd::Define { name, file } => {
+                    let (e, warnings) = concept::define(&v, &name, &Json::String(read_text(&file, stdin)?)).await?;
+                    writeln!(out, "{name}: {e}")?;
+                    for w in warnings {
+                        eprintln!("warning: {w}");
+                    }
+                }
+            }
+        }
         Command::Import { path, domain } => {
             let v = open(&dir, &cli.session).await?;
             let docs = if path.is_dir() {
@@ -535,9 +573,9 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let results = import::import(&v, &docs, &Options { domain, derive_ids: false }).await?;
             report(out, json, results)?;
         }
-        Command::Export { dir: to } => {
+        Command::Export { dir: to, concept } => {
             let v = open(&dir, &cli.session).await?;
-            report(out, json, import::export(&v, &to).await?)?;
+            report(out, json, import::export(&v, &to, concept.as_deref()).await?)?;
         }
         Command::Reindex => {
             let v = open(&dir, &cli.session).await?;
@@ -565,20 +603,21 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let v = open(&dir, &cli.session).await?;
             match cmd {
                 RunnerCmd::Add { path, timeout, title, command } => {
-                    let mut fields = serde_json::Map::new();
-                    fields.insert(runner::COMMAND.into(), json!(serde_json::to_string(&command)?));
+                    let mut put = concept::Put::at(&path).field("command", json!(serde_json::to_string(&command)?));
                     if let Some(t) = timeout {
                         runner::parse_duration(&t)?;
-                        fields.insert(runner::TIMEOUT.into(), json!(t));
+                        put = put.field("timeout", json!(t));
                     }
-                    let put = Put { path: Some(path.clone()), title, fields, concept: Some("runner".into()), ..Default::default() };
-                    note::put(&v, put, true).await?;
+                    if let Some(t) = title {
+                        put = put.field("title", json!(t));
+                    }
+                    concept::put(&v, "runner", put, true).await?;
                     writeln!(out, "wrote {path}")?;
                 }
                 RunnerCmd::List => {
                     let mut runners = Vec::new();
                     for r in runner::all(&v).await? {
-                        let protected = note::load(&v, &r.this).await?.is_protected();
+                        let protected = entity::load(&v, &r.this).await?.is_protected();
                         runners.push(match r.argv() {
                             Ok(argv) => json!({"path": r.path.0, "command": argv, "timeout": r.timeout(), "protected": protected}),
                             Err(e) => json!({"path": r.path.0, "error": e.to_string()}),
@@ -734,19 +773,19 @@ async fn task_cmd(
                 }
                 None => None,
             };
-            let mut fields = serde_json::Map::new();
-            fields.insert(task::RUNNER.into(), json!(runner));
-            fields.insert(task::EVERY.into(), json!(every));
-            fields.insert(task::PROMPT.into(), json!(prompt));
+            let mut put =
+                concept::Put::at(&path).field("runner", json!(runner)).field("every", json!(every)).field("prompt", json!(prompt));
             if let Some(w) = when {
                 notation::parse(&Json::String(w.clone()))?;
-                fields.insert(task::WHEN.into(), json!(w));
+                put = put.field("when", json!(w));
             }
             if let Some(c) = cwd {
-                fields.insert(task::CWD.into(), json!(c));
+                put = put.field("cwd", json!(c));
             }
-            let put = Put { path: Some(path.clone()), title, fields, concept: Some("task".into()), ..Default::default() };
-            note::put(v, put, true).await?;
+            if let Some(t) = title {
+                put = put.field("title", json!(t));
+            }
+            concept::put(v, "task", put, true).await?;
             writeln!(out, "wrote {path}; it runs here after `dreams task deploy {path}`")?;
         }
         TaskCmd::List => {
@@ -790,16 +829,16 @@ async fn task_cmd(
             writeln!(out, "disabled {href}")?;
         }
         TaskCmd::Rm { task: href } => {
-            note::delete(v, &href, true).await?;
+            crate::feed::delete(v, &href, true).await?;
             writeln!(out, "deleted {href}")?;
         }
         TaskCmd::Check { task: href } => {
-            let e = note::resolve(v, &href).await?;
+            let e = entity::resolve(v, &href).await?;
             print_json(out, &task::evaluate(v, &e, vault::now_ms()).await?)?;
         }
         TaskCmd::Run { task: href, now } => {
             if now {
-                let e = note::resolve(v, &href).await?;
+                let e = entity::resolve(v, &href).await?;
                 let eval = task::evaluate(v, &e, vault::now_ms()).await?;
                 print_json(out, &task::fire(v, &eval, vault::now_ms(), true).await?)?;
             } else {
@@ -839,12 +878,21 @@ async fn note_cmd(
             }
             report(out, json, results)?;
         }
-        NoteCmd::Get { note: href } => {
-            let n = note::get(v, &href).await?;
-            if json { print_json(out, &n.to_json())? } else { write!(out, "{}", n.markdown())? }
+        NoteCmd::Get { note: href, raw } => {
+            let n = entity::get(v, &href).await?;
+            let doc = match raw {
+                true => None,
+                false => import::document(v, &n.entity, None).await?,
+            };
+            match (doc, json) {
+                (None, true) => print_json(out, &n.to_json())?,
+                (None, false) => write!(out, "{}", n.markdown())?,
+                (Some(doc), true) => print_json(out, &doc)?,
+                (Some(doc), false) => write!(out, "{}", import::format(n.path().unwrap_or_default(), &doc)?)?,
+            }
         }
         NoteCmd::Rm { note: href } => {
-            note::delete(v, &href, true).await?;
+            crate::feed::delete(v, &href, true).await?;
             writeln!(out, "deleted {href}")?;
         }
         NoteCmd::List { tag, prefix, limit } => search(v, dir, out, json, "", tag, prefix, limit).await?,
@@ -854,7 +902,7 @@ async fn note_cmd(
             search(&followed, dir, out, json, &q, tag, prefix, limit).await?
         }
         NoteCmd::History { note: href, attribute } => {
-            let e = note::resolve(v, &href).await?;
+            let e = entity::resolve(v, &href).await?;
             let rows: Vec<Json> = v
                 .history(&e, attribute.as_deref())
                 .await?

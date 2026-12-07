@@ -1,10 +1,12 @@
 //! dreams: a memory substrate for agents on DialogDB. See SPEC.md.
 
 pub mod cli;
+pub mod concept;
 pub mod concepts;
 pub mod daemon;
 pub mod describe;
 pub mod diff;
+pub mod entity;
 pub mod error;
 pub mod feed;
 pub mod hash;

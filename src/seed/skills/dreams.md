@@ -1,29 +1,32 @@
 ---
-dreams.skill:
-  name: dreams
-  description: "How the Dreams vault works, and how to set up scheduled tasks, runners, skills, prompts, and feeds in it. Use before you set up, automate, schedule, or configure anything in Dreams, or when the user asks how Dreams works."
+_concept: skill
+name: dreams
+description: "How the Dreams vault works, and how to set up scheduled tasks, runners, skills, prompts, and feeds in it. Use before you set up, automate, schedule, or configure anything in Dreams, or when the user asks how Dreams works."
 ---
 # Dreams
 
 Dreams is a vault of notes that agents and the user share. Use this skill when the user asks you to set up, automate, schedule, or configure something in the vault. Use it also when the user asks how Dreams works. To ask questions across many notes, or to store a new kind of thing, use the dialog skill.
 
-## Notes
+## Concepts and notes
 
-The vault holds facts about entities. A note is an entity with a path. A note has these fields:
+The vault holds facts about entities. A concept is a named kind of thing, with fields: `note`, `task`, `bookmark`, `daily`, and others. `describe` lists the concepts, and `get_concept` gives one's fields. One entity can be several concepts at once: a daily note is a note too.
+
+A note is an entity with a path. The `note` concept has these fields:
 - `path`: where the note lives, for example `notes/sleep.md`. Use lowercase letters, digits, and `-`. Use `/` to make folders. End the path with `.md` for a note with content, and `.json` for others. The path is a name: you can rename a note, and links to it still work.
-- `title`, `content` (Markdown), and `tags`. Search reads them.
-- Other attributes, named `domain/name`, for example `dreams.task/every`. `get_note` shows them grouped by domain.
+- `title`, `content` (Markdown), and `tag` (a list). Search reads them. Most concepts have these fields too.
 - `updated` and `by`: when the note last changed, and who changed it. The vault writes them.
 
 Follow these rules when you write:
-- Call `put_note` with `path`. It creates the note, or updates it. Send only the fields you change: fields you leave out do not change.
-- To change attributes, send `fields`, for example `{"dreams.task/every": "1h"}`. A list replaces all values. `null` removes them.
-- To be sure you do not overwrite a change you have not seen, send `expect_updated` with the `updated` you read. If the note changed, `put_note` fails. Read it again, and write again.
+- Call `put` with `concept` and `path`. Use the concept that fits the thing, and `note` for a plain note. It creates the entity, or updates it. The concept you write through, unless it is `note`, is how export and `note get` show the entity.
+- Send the concept's fields by name in `fields`, for example `{"title": "Sleep", "tag": ["health"]}`. Send only the fields you change: fields you leave out do not change. A list replaces all values of a field that has many. `null` removes them.
+- The vault checks the write: each field's type, and that the entity is then an instance of the concept. A refused write writes nothing, and the error names the fields to fix.
+- To be sure you do not overwrite a change you have not seen, send `expect_updated` with the `updated` you read. If the entity changed, `put` fails. Read it again, and write again.
 - `[[path]]` in content links to another note. A link to a note that does not exist yet starts to work when the note is made.
+- To store a kind of thing that no concept fits, see "Store a new kind of thing" in the dialog skill.
 
 To find notes:
 - `search` searches the title, content, and tags. It filters by `tag` and by `prefix` of the path. With no `q`, it lists notes, newest first.
-- `get_note` reads one note, by path, `dreams:///<path>`, or entity.
+- `get` reads one entity, by path, `dreams:///<path>`, or entity. With `concept`, it reads the entity as that concept: its fields by name.
 - `backlinks` and `neighbors` follow links. `changes` lists notes changed since a time.
 - `describe` and `query` answer questions across notes. See the dialog skill.
 
@@ -36,12 +39,11 @@ To find notes:
 | Skill | `skills/<name>.md` | `skill` |
 | Prompt | `prompts/<name>.md` | `prompt` |
 | Feed | `feeds/<name>.md` | `feed` |
-| Concept | `schemas/<name>.yaml` | none: use `define` |
 | Run receipt | `runs/<task path without its extension>/<id>.md` | `run` |
 
 These notes are read-only for you: the seeded runners (`runners/claude.json`, `runners/codex.json`, `runners/pi.json`, `runners/feeds.json`) and run receipts. The user changes them with the `dreams` CLI.
 
-When you write one of these, call `put_note` with `concept` set to its concept. The vault then checks the fields.
+Write each with `put` and its concept. Call `get_concept` to see its fields.
 
 ## Set up a scheduled task
 
@@ -49,34 +51,34 @@ A task wakes an agent on a schedule, with a prompt. A task note is a template. I
 
 1. Call `list_tasks`. It shows each task, its state on this vault, and whether a scheduler runs. If a task that does the same work exists, change it. Do not make a second one.
 2. Choose a runner. Call `search` with no `q` and `prefix` set to `runners/`. Use `runners/claude.json` if the user did not ask for a different agent. Write a new runner only when no runner fits (see "Write a runner").
-3. Write the task with `put_note`, `concept` set to `task`, and these `fields`:
-   - `dreams.task/runner`: the path of the runner, for example `runners/claude.json`.
-   - `dreams.task/every`: the interval, a number and one of `s`, `m`, `h`, `d`, `w`. For example `15m` or `1d`.
-   - `dreams.task/prompt`: the text the agent gets. See step 4.
-   - `dreams.task/when` (optional): a query, as JSON text (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
-   - `dreams.task/cwd` (optional): the folder the agent runs in. A relative path is relative to the vault's folder. The default is `workspace`. Do not set it to the home folder unless the user asks.
-   - Give the task a `title`: a short name for the user.
+3. Write the task with `put`, `concept` set to `task`, and these `fields`:
+   - `runner`: the path of the runner, for example `runners/claude.json`.
+   - `every`: the interval, a number and one of `s`, `m`, `h`, `d`, `w`. For example `15m` or `1d`.
+   - `prompt`: the text the agent gets. See step 4.
+   - `when` (optional): a query, as a JSON object (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
+   - `cwd` (optional): the folder the agent runs in. A relative path is relative to the vault's folder. The default is `workspace`. Do not set it to the home folder unless the user asks.
+   - `title`: a short name for the user.
 4. Write the prompt so that it is complete without this conversation. The agent that runs it does not know what you and the user said. Tell it the goal, the notes to read, the notes to write, and when to stop. Name the skills it must use, for example "Use the daily-note skill."
 5. Call `deploy_task` with the task path. The user sees the task, the runner command, the folder, the query, and the prompt, and confirms. Tell the user what they will see before you call it.
    - If the user does not confirm, nothing runs. Ask what to change.
    - If the client cannot ask the user, the error gives a command. Give the user that command.
-6. Test the task. Call `run_task` with the task path. The scheduler fires it on its next tick. Then call `search` with no `q` and `prefix` set to `runs/<task path without its extension>/`, and read the newest receipt with `get_note`:
-   - `dreams.run/error` is empty and `dreams.run/exit-code` is 0: the run worked. The content is the agent's last message.
+6. Test the task. Call `run_task` with the task path. The scheduler fires it on its next tick. Then call `search` with no `q` and `prefix` set to `runs/<task path without its extension>/`, and read the newest receipt with `get` and `concept` set to `run`:
+   - `error` is empty and `exit-code` is 0: the run worked. The content is the agent's last message.
    - If not, read the error. For example, a missing command means the runner's program is not installed. Fix the task or the runner, then deploy again.
 7. If `list_tasks` shows the scheduler as stale, no task fires. Tell the user to run `dreams daemon install` in a terminal.
 8. Tell the user what runs, how often, with which runner, and in which folder.
 
 After the task is set up:
 - A deploy freezes the task and its runner as a version. The deployed version keeps running after an edit, and the edit runs only after the next deploy. `list_tasks` shows `changed: true` until then.
-- Each receipt links the version that ran in `dreams.run/version`. Read it with `get_note` to see exactly what ran.
+- Each receipt links the version that ran in its `version` field. Read it with `get` to see exactly what ran.
 - To stop a task on this vault, call `disable_task`. To start it again, call `deploy_task`.
-- To remove a task, call `delete_note`. Its receipts stay.
+- To remove a task, call `delete`. Its receipts stay.
 
 ## Write a runner
 
-A runner is the command that starts an agent. Write one only when the user wants an agent or a program that no runner starts. Use `concept` set to `runner`, and these fields:
-- `dreams.runner/command`: the program and its arguments, as a JSON array in a string, for example `"[\"claude\", \"-p\"]"`. No shell runs it: pipes, `&&`, and `$VAR` do not work.
-- `dreams.runner/timeout` (optional): the longest run, for example `10m`. The default is `10m`.
+A runner is the command that starts an agent. Write one only when the user wants an agent or a program that no runner starts. Use `put` with `concept` set to `runner`, and these fields:
+- `command`: the program and its arguments, as a list, for example `["claude", "-p"]`. No shell runs it: pipes, `&&`, and `$VAR` do not work.
+- `timeout` (optional): the longest run, for example `10m`. The default is `10m`.
 
 The agent gets the prompt on stdin. The vault reads its last message from stdout, or from the file `{out}` if the command wrote it. These tokens are replaced in each argument:
 - `{mcp}`: an MCP config file that connects the agent to this vault.
@@ -87,13 +89,13 @@ To change a seeded runner, read it, and write a copy at a new path. Then point t
 
 ## Write a skill
 
-A skill teaches an agent one workflow. Use the path `skills/<name>.md`, `concept` set to `skill`, and:
-- `fields`: `dreams.skill/name` (lowercase letters, digits, and `-`; 64 characters or less) and `dreams.skill/description` (what the skill does and when to use it; 1024 characters or less). Agents read only the description to decide if they use the skill, so name the words a user says.
+A skill teaches an agent one workflow. Use `put` with the path `skills/<name>.md`, `concept` set to `skill`, and these fields:
+- `name` (lowercase letters, digits, and `-`; 64 characters or less) and `description` (what the skill does and when to use it; 1024 characters or less). Agents read only the description to decide if they use the skill, so name the words a user says.
 - `content`: the steps, in Markdown. Write numbered steps. Name the tools and the exact fields.
 
 ## Write a prompt
 
-A prompt is a command the user runs, for example `/dreams:<name>` in Claude Code. Use the path `prompts/<name>.md`, `concept` set to `prompt`, and `fields` with `dreams.prompt/name` and `dreams.prompt/description`, with the same rules as a skill. A prompt has no arguments: the text the user types comes to the agent beside it. Make `content` short, and name the skill to use.
+A prompt is a command the user runs, for example `/dreams:<name>` in Claude Code. Use `put` with the path `prompts/<name>.md`, `concept` set to `prompt`, and the fields `name`, `description` and `content`, with the same rules as a skill. A prompt has no arguments: the text the user types comes to the agent beside it. Make `content` short, and name the skill to use.
 
 ## Add a feed
 
@@ -127,4 +129,4 @@ Some steps need the user. Give the user the exact command.
 
 ## Other people's vaults
 
-A followed vault has a petname. Its notes are `dreams://<petname>/<path>`: read them with `get_note`, and query them with `query` or `describe` and `vault` set to the petname. Queries do not join across vaults. To relate their notes to this vault, write a note here that links to them with `[[dreams://<petname>/<path>]]`.
+A followed vault has a petname. Its notes are `dreams://<petname>/<path>`: read them with `get`, and query them with `query` or `describe` and `vault` set to the petname. Queries do not join across vaults. To relate their notes to this vault, write a note here that links to them with `[[dreams://<petname>/<path>]]`.

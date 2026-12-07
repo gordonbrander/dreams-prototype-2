@@ -1,19 +1,18 @@
 {
+  "_concept": "runner",
   "title": "Claude Code, headless",
-  "dreams.runner": {
-    "command": [
-      "claude",
-      "-p",
-      "--permission-mode",
-      "dontAsk",
-      "--allowedTools",
-      "Bash,Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__dreams",
-      "--settings",
-      "{\"sandbox\":{\"enabled\":true,\"autoAllowBashIfSandboxed\":true,\"excludedCommands\":[\"dreams\"]}}",
-      "--mcp-config",
-      "{mcp}",
-      "--strict-mcp-config"
-    ],
-    "timeout": "10m"
-  }
+  "command": [
+    "claude",
+    "-p",
+    "--permission-mode",
+    "dontAsk",
+    "--allowedTools",
+    "Bash,Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__dreams",
+    "--settings",
+    "{\"sandbox\":{\"enabled\":true,\"autoAllowBashIfSandboxed\":true,\"excludedCommands\":[\"dreams\"]}}",
+    "--mcp-config",
+    "{mcp}",
+    "--strict-mcp-config"
+  ],
+  "timeout": "10m"
 }

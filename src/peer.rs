@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::note::{self, Note};
+use crate::entity::{self, Facts};
 use crate::vault::{self, Site, Vault};
 
 /// The space of the repository this device publishes.
@@ -239,27 +239,27 @@ pub async fn followed(vault: &Vault, name: &str) -> Result<Vault> {
 
 /// Copy a note into the `public` repository, then push it.
 pub async fn publish(vault: &Vault, href: &str) -> Result<SyncReport> {
-    let note = note::get(vault, href).await?;
+    let facts = entity::get(vault, href).await?;
     let public = vault.view(PUBLIC).await?;
-    let old = note::load(&public, &note.entity).await?;
+    let old = entity::load(&public, &facts.entity).await?;
     let mut changes = Vec::new();
-    for (the, values) in &note.facts {
+    for (the, values) in &facts.facts {
         if the == vault::UPDATED || the == vault::BY {
             continue;
         }
-        let many = values.len() > 1 || crate::concepts::is_many(the);
-        changes.extend(note::replace(&note.entity, the, old.values(the), values, many)?);
+        // Copy the claims as stored: add and retract, never succeed.
+        changes.extend(entity::replace(&facts.entity, the, old.values(the), values, &dialog_artifacts::Pick::All)?);
     }
     public.write(changes).await?;
     sync(vault, true).await
 }
 
 /// A note in a followed vault: `dreams://<petname>/<path>`.
-pub async fn get_remote(vault: &Vault, href: &str) -> Result<Option<Note>> {
+pub async fn get_remote(vault: &Vault, href: &str) -> Result<Option<Facts>> {
     let Some(rest) = href.strip_prefix("dreams://") else { return Ok(None) };
     let Some((name, path)) = rest.split_once('/') else { return Ok(None) };
     if name.is_empty() {
         return Ok(None);
     }
-    Ok(Some(note::get(&followed(vault, name).await?, path).await?))
+    Ok(Some(entity::get(&followed(vault, name).await?, path).await?))
 }

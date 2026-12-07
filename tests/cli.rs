@@ -46,9 +46,9 @@ fn a_note_round_trips_through_put_get_search_and_query() {
     assert!(s.ok(&["init"], "").contains("ok       skills/dialog.md"));
     s.ok(&["note", "put", "notes/a.md"], "---\ntitle: Alpha\ntags: [x]\n---\nhello [[notes/b.md]]\n");
     let md = s.ok(&["note", "get", "notes/a.md"], "");
-    assert!(md.contains("title: Alpha") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
+    assert!(md.starts_with("---\n_concept: note\n_entity: did:key:") && md.contains("title: Alpha\n") && md.ends_with("---\nhello [[notes/b.md]]\n"), "{md}");
 
-    // What `get` prints, `put` takes back: the same facts, no new ones.
+    // What `get` prints, `put` takes back: the same document.
     s.ok(&["note", "put", "notes/a.md"], &md);
     assert_eq!(s.ok(&["note", "get", "notes/a.md"], ""), md);
 
@@ -57,14 +57,14 @@ fn a_note_round_trips_through_put_get_search_and_query() {
 
     let rows = s.json(
         &["query", "-"],
-        r#"{"deduce": {"find": ["n", "missing"]}, "when": [
+        r#"{"find": ["n", "missing"], "when": [
             {"assert": {"with": {"is": {"the": "dreams.note/dangling", "as": "text:", "pick": "all:"}}},
              "where": {"this": {"?": {"name": "n"}}, "is": {"?": {"name": "missing"}}}}]}"#,
     );
     assert_eq!(rows[0]["missing"], "notes/b.md");
 
     // YAML works too.
-    let yaml = "deduce: {find: [n]}\nwhen:\n  - assert: {with: {is: {the: dreams.note/title, as: 'text:'}}}\n    where: {this: {'?': {name: n}}, is: Alpha}\n";
+    let yaml = "find: [n]\nwhen:\n  - assert: {with: {is: {the: dreams.note/title, as: 'text:'}}}\n    where: {this: {'?': {name: n}}, is: Alpha}\n";
     assert_eq!(s.json(&["query", "-"], yaml).as_array().unwrap().len(), 1);
 }
 
@@ -76,7 +76,7 @@ fn errors_are_json_with_a_name() {
     let e: Value = serde_json::from_str(&err).unwrap();
     assert_eq!(e["name"], "not_found");
 
-    let (_, _, err) = s.run(&["query", "-"], r#"{"deduce": {"find": ["x"]}, "when": []}"#);
+    let (_, _, err) = s.run(&["query", "-"], r#"{"find": ["x"], "when": []}"#);
     let e: Value = serde_json::from_str(&err).unwrap();
     assert_eq!(e["name"], "query");
     assert!(e["hint"].is_string(), "{e}");
@@ -92,12 +92,13 @@ fn import_export_and_mcp_json() {
     let report = s.json(&["import", src.to_str().unwrap()], "");
     assert_eq!(report["errors"], 0);
     assert_eq!(report["results"].as_array().unwrap().len(), 1);
-    let note = s.json(&["note", "get", "notes/x.md"], "");
-    assert_eq!(note["dreams.json"]["mood"], "calm", "untyped keys go to dreams.json");
+    let note = s.json(&["note", "get", "--raw", "notes/x.md"], "");
+    assert_eq!(note["dreams.json"]["mood"], serde_json::json!(["calm"]), "untyped keys go to dreams.json, as the list of their facts");
 
     let out = s.dir.with_extension("out");
     s.ok(&["export", out.to_str().unwrap()], "");
-    assert!(std::fs::read_to_string(out.join("notes/x.md")).unwrap().contains("mood: calm"));
+    let x = std::fs::read_to_string(out.join("notes/x.md")).unwrap();
+    assert!(x.contains("_concept: note\n") && x.contains("title: X\n") && !x.contains("mood"), "a note's document has its note fields: {x}");
     assert!(out.join("skills/dialog.md").exists());
 
     let entry = s.json(&["mcp-json"], "");

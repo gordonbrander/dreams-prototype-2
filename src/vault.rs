@@ -23,7 +23,7 @@ use dialog_storage::provider::FileSystem;
 use dialog_storage::resource::Resource as _;
 use dialog_effects::storage::{Directory, Location};
 use dialog_peer::{Allowance, OpenCredential, Peer, Session, SpaceVaultExt as _};
-use dialog_query::{Application, ConceptConclusion, ConceptQuery, DeductiveRule, Environment, EvaluationError, Match, Output as _, Scope, Selection};
+use dialog_query::{Application, ConceptConclusion, ConceptDescriptor, ConceptQuery, Parameters, DeductiveRule, Environment, EvaluationError, Match, Output as _, Scope, Selection};
 use dialog_query::{Query, Term};
 use dialog_repository::schema::{self, DidExt as _};
 use dialog_repository::{ACCESS_BRANCH, Branch, Repository, RepositoryExt as _, SiteAddress, Subscription, Upstream, contact};
@@ -422,6 +422,36 @@ impl Vault {
             None => self.vault.select(query).perform(&self.env).try_vec().await,
         };
         rows.map_err(|e| Error::query(e, None))
+    }
+
+    /// Whether `this` is an instance of `concept` once `pending` lands: the
+    /// concept query Dialog would run, over the vault with the uncommitted
+    /// writes layered on, so values rules derive from them count.
+    pub async fn matches(&self, concept: &ConceptDescriptor, this: &Entity, pending: &[Instruction]) -> Result<bool> {
+        self.vault.refresh(&self.env).await.map_err(Error::dialog)?;
+        let mut terms = Parameters::new();
+        terms.insert("this".into(), Term::Constant(Value::Entity(this.clone())));
+        for (name, _) in concept.with().iter() {
+            terms.insert(name.into(), Term::var(name));
+        }
+        let query = ConceptQuery { predicate: concept.clone(), terms };
+        // An overlay only adds and tombstones: a one-value assert succeeds
+        // the stored value at commit, so retract that here to see the result.
+        let mut overlay: Vec<Instruction> = pending.iter().map(copy).collect();
+        for change in pending {
+            if let Instruction::Assert(a, pick) = change
+                && *pick != Pick::All
+            {
+                for old in self.values(&a.of, &a.the.to_string()).await? {
+                    if old != a.is {
+                        overlay.push(Instruction::Retract(Artifact { the: a.the.clone(), of: a.of.clone(), is: old, cause: None }));
+                    }
+                }
+            }
+        }
+        let batch: Changes = overlay.into_iter().collect();
+        let rows = self.vault.query().with(batch).select(query).perform(&self.env).try_vec().await;
+        Ok(!rows.map_err(|e| Error::query(e, None))?.is_empty())
     }
 
     /// Every binding of the variables in `rule`'s body, one `Match` per

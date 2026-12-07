@@ -1,25 +1,26 @@
-//! The `query` tool (SPEC §8.3): a Dialog deductive rule in formal
-//! notation, run once without installing it.
+//! The `query` tool (SPEC §8.3) and installing rules, in Dialog's formal
+//! notation.
 //!
-//! dreams adds a little on top of Dialog's notation:
-//! - `"deduce": {"find": [...]}` names the result columns.
+//! A query is premises with blanks, and its answer is every binding:
+//! `{"find": [...], "when": [...], "unless": [...], "reduce": {...}}`. A
+//! rule is the same body under a concept head, `deduce`; `query` with a
+//! `deduce` is a dry run of the rule, returning its conclusions.
 //! - `{"assert": {"concept": "<name>"}}` names a concept instead of inlining it.
-//! - Dialog requires a rule to bind `this`. With `find`, dreams renames the
-//!   first entity variable (one bound at a premise's `this`) to `this`.
-//! - `reduce` runs Dialog's fold on the rule's solutions, since a deductive
-//!   rule refuses `reduce` at this tag.
+//! - Dialog evaluates a body under a head that binds `this`. For `find`,
+//!   dreams writes that head, renaming the first entity variable (one bound
+//!   at a premise's `this`) to `this`.
+//! - `reduce` is Dialog's fold over the solutions. Dialog refuses it in an
+//!   installed rule, which is open to facts arriving; a query is closed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use dialog_artifacts::Value;
 use dialog_query::{Aggregator, Any, Binding, DeductiveRule, DeductiveRuleDescriptor, Match, Reduce, ReduceEntry, Term};
 use serde_json::{Map, Value as Json, json};
 
-use crate::concepts;
 use crate::error::{Error, Result};
 use crate::markdown;
-use crate::value::{self, to_json};
+use crate::value::to_json;
 use crate::vault::Vault;
 
 pub const DEFAULT_LIMIT: usize = 100;
@@ -83,7 +84,7 @@ pub fn filter_query(tag: Option<&str>, glob: Option<&str>, concept: Option<&str>
     if let Some(concept) = concept {
         when.push(json!({"assert": {"concept": concept}, "where": {"this": note}}));
     }
-    json!({"deduce": {"find": ["note", "path", "updated"]}, "when": when})
+    json!({"find": ["note", "path", "updated"], "when": when})
 }
 
 /// Accept a rule as a JSON object, or as JSON or YAML text.
@@ -91,24 +92,8 @@ pub fn parse(input: &Json) -> Result<Map<String, Json>> {
     match input {
         Json::Object(m) => Ok(m.clone()),
         Json::String(s) => markdown::yaml_to_map(s),
-        _ => Err(Error::invalid("a rule is an object with `deduce` and `when`")),
+        _ => Err(Error::invalid("a query is an object with `find` and `when`; a rule, with `deduce` and `when`")),
     }
-}
-
-/// The concept named by a built-in name or a schema note path.
-pub async fn concept(vault: &Vault, name: &str) -> Result<Json> {
-    if let Some(c) = concepts::builtin(name) {
-        return Ok(c);
-    }
-    let missing = || Error::query(format!("no concept named {name:?}"), Some("call describe to list the concepts"));
-    let entity = vault.having("dreams.note/path", Value::String(name.into())).await?.into_iter().next().ok_or_else(missing)?;
-    let content = vault.values(&entity, "dreams.note/content").await?;
-    let text = content.first().and_then(value::text).ok_or_else(missing)?;
-    let c = markdown::yaml_to_map(text)?;
-    if !c.contains_key("with") {
-        return Err(Error::query(format!("{name} has no `with`"), Some("a schema note's content is a concept in formal notation")));
-    }
-    Ok(Json::Object(c))
 }
 
 async fn resolve_concepts(vault: &Vault, rule: &Map<String, Json>) -> Result<BTreeMap<String, Json>> {
@@ -117,7 +102,7 @@ async fn resolve_concepts(vault: &Vault, rule: &Map<String, Json>) -> Result<BTr
         if let Some(name) = premise["assert"]["concept"].as_str()
             && !out.contains_key(name)
         {
-            out.insert(name.to_string(), concept(vault, name).await?);
+            out.insert(name.to_string(), crate::concept::get(vault, name).await?);
         }
     }
     Ok(out)
@@ -173,6 +158,13 @@ pub async fn define_rule(vault: &Vault, rule: &Json) -> Result<String> {
 }
 
 pub fn plan(mut rule: Map<String, Json>, concepts: &BTreeMap<String, Json>) -> Result<Plan> {
+    if rule.get("deduce").is_some_and(|d| d.get("find").is_some()) {
+        return Err(Error::query("`find` goes at the top level, not in `deduce`", Some(r#"{"find": ["note", "path"], "when": [...]}"#)));
+    }
+    let find = rule.remove("find");
+    if find.is_some() && rule.contains_key("deduce") {
+        return Err(Error::query("give `find` or `deduce`, not both", Some("`find` for bindings; `deduce` to dry-run a rule")));
+    }
     if constrains_a_variable(&Json::Object(rule.clone())) {
         // Dialog parses `{"?": {"where": ...}}` at this tag but ignores it.
         return Err(Error::query(
@@ -186,9 +178,9 @@ pub fn plan(mut rule: Map<String, Json>, concepts: &BTreeMap<String, Json>) -> R
         Some(_) => return Err(Error::query("`reduce` must be an object", None)),
         None => None,
     };
-    let deduce = rule.get("deduce").cloned().unwrap_or(Json::Null);
-    let Some(find) = deduce.get("find") else {
-        // A full head: the caller binds `this` and names the fields.
+    let Some(find) = find else {
+        // A rule's head: a dry run returns its conclusions, `this` and the fields.
+        let deduce = rule.get("deduce").cloned().unwrap_or(Json::Null);
         let fields: Vec<String> = deduce["with"].as_object().map(|w| w.keys().cloned().collect()).unwrap_or_default();
         let descriptor = descriptor(rule)?;
         let mut columns = vec!["this".to_string()];
@@ -367,8 +359,10 @@ mod tests {
 
     #[test]
     fn find_becomes_a_head_and_this_is_renamed() {
+        let old = parse(&json!({"deduce": {"find": ["note"]}, "when": []})).unwrap();
+        assert!(plan(old, &BTreeMap::new()).unwrap_err().to_string().contains("top level"));
         let rule = parse(&json!({
-            "deduce": {"find": ["note", "path"]},
+            "find": ["note", "path"],
             "when": [{"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:"}}},
                       "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "path"}}}}]
         }))

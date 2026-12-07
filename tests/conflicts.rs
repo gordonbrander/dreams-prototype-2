@@ -1,6 +1,8 @@
 //! Conflicts: what a sync merge leaves, found, merged and settled.
 
-use dreams::note::{self, CONTENT, Put};
+use dreams::concept;
+use dreams::entity;
+use dreams::note::CONTENT;
 use dreams::peer;
 use dreams::resolve::{self, Reply};
 use dreams::vault::Vault;
@@ -13,8 +15,8 @@ impl Drop for Dir {
     }
 }
 
-fn content(path: &str, text: &str) -> Put {
-    Put { path: Some(path.into()), content: Some(text.into()), ..Default::default() }
+fn content(path: &str, text: &str) -> concept::Put {
+    concept::Put::at(path).field("content", serde_json::json!(text))
 }
 
 /// Two devices that sync through a folder, as `tests/sync.rs` sets them up.
@@ -33,13 +35,13 @@ async fn devices(base: &std::path::Path) -> (Vault, Vault) {
 /// writes `ours` and B `theirs` without seeing each other, and they sync.
 async fn merged_edits(a: &Vault, b: &Vault, edits: &[(&str, &str, &str, &str)]) {
     for (path, base, _, _) in edits {
-        note::put(a, content(path, base), false).await.unwrap();
+        concept::put(a, "note", content(path, base), false).await.unwrap();
     }
     a.push().await.unwrap();
     b.pull().await.unwrap();
     for (path, _, ours, theirs) in edits {
-        note::put(a, content(path, ours), false).await.unwrap();
-        note::put(b, content(path, theirs), false).await.unwrap();
+        concept::put(a, "note", content(path, ours), false).await.unwrap();
+        concept::put(b, "note", content(path, theirs), false).await.unwrap();
     }
     a.push().await.unwrap();
     b.pull().await.unwrap();
@@ -79,6 +81,6 @@ async fn conflicts() {
     resolve::resolve(&v, "notes/marked.md", CONTENT, &edit, false).await.unwrap();
 
     assert!(resolve::list(&v, &[CONTENT.to_string()]).await.unwrap().is_empty());
-    assert_eq!(note::get(&v, "notes/clean.md").await.unwrap().text(CONTENT), Some("ONE\ntwo\nTHREE\n"));
-    assert_eq!(note::get(&v, "notes/marked.md").await.unwrap().text(CONTENT), Some("one\na\nb\n"));
+    assert_eq!(entity::get(&v, "notes/clean.md").await.unwrap().text(CONTENT), Some("ONE\ntwo\nTHREE\n"));
+    assert_eq!(entity::get(&v, "notes/marked.md").await.unwrap().text(CONTENT), Some("one\na\nb\n"));
 }

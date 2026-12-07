@@ -51,4 +51,8 @@ pub struct Run {
     pub finished: Finished,
     pub exit_code: Option<ExitCode>,
     pub error: Option<Error>,
+    pub title: Option<note::Title>,
+    pub content: Option<note::Content>,
+    pub tag: Option<note::Tag>,
+    pub protected: Option<note::Protected>,
 }

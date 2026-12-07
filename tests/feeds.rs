@@ -1,7 +1,8 @@
 //! Feed items: dedup by key, the seen marker, and convergence across vaults.
 
 use dreams::feed::{self, Feed, Scrape};
-use dreams::note::{self, Put};
+use dreams::concept::{self, Put};
+use dreams::entity;
 use dreams::vault::Vault;
 use serde_json::json;
 
@@ -26,14 +27,11 @@ async fn vault_with_feed(dirs: &mut Dirs) -> (Vault, Feed) {
     let dir = std::env::temp_dir().join(format!("dreams-feeds-{}", uuid::Uuid::now_v7()));
     dirs.0.push(dir.clone());
     let v = Vault::open(&dir).await.unwrap();
-    let fields = [("dreams.feed/url", json!("https://example.com/rss"))];
     let input = Put {
-        path: Some("feeds/example.md".into()),
         entity: Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
-        fields: fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
-        ..Default::default()
+        ..Put::at("feeds/example.md").field("url", json!("https://example.com/rss"))
     };
-    note::put(&v, input, true).await.unwrap();
+    concept::put(&v, "feed", input, true).await.unwrap();
     let f = feed::feeds(&v, None).await.unwrap().remove(0);
     (v, f)
 }
@@ -50,9 +48,9 @@ async fn items_are_new_once_deleted_items_stay_deleted_and_vaults_converge() {
     assert!(feed::apply(&a, &fa, drafts.clone()).await.unwrap().is_empty(), "a second pull sees nothing new");
 
     // A deleted item stays deleted.
-    note::delete(&a, new[0].path.as_deref().unwrap(), false).await.unwrap();
+    feed::delete(&a, new[0].path.as_deref().unwrap(), false).await.unwrap();
     assert!(feed::apply(&a, &fa, drafts.clone()).await.unwrap().is_empty());
-    assert!(note::get(&a, new[0].path.as_deref().unwrap()).await.is_err());
+    assert!(entity::get(&a, new[0].path.as_deref().unwrap()).await.is_err());
     // Items are members of the FeedItem concept; a deleted one keeps only
     // its seen marker, with no path, so it is not an item any more.
     let items = a.members(dialog_query::Query::<dreams::concepts::FeedItem>::default()).await.unwrap();
@@ -61,8 +59,8 @@ async fn items_are_new_once_deleted_items_stay_deleted_and_vaults_converge() {
     // Another device pulling the same feed writes the same entities.
     let (b, fb) = vault_with_feed(&mut dirs).await;
     feed::apply(&b, &fb, drafts.clone()).await.unwrap();
-    let ea = note::get(&a, new[1].path.as_deref().unwrap()).await.unwrap().entity;
-    let eb = note::get(&b, new[1].path.as_deref().unwrap()).await.unwrap().entity;
+    let ea = entity::get(&a, new[1].path.as_deref().unwrap()).await.unwrap().entity;
+    let eb = entity::get(&b, new[1].path.as_deref().unwrap()).await.unwrap().entity;
     assert_eq!(ea, eb);
 }
 
@@ -260,7 +258,7 @@ async fn a_feed_that_works_again_forgets_its_failures() {
         fields: [(feed::FAILURES, json!(5)), (feed::RETRY_AFTER, json!(far))].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         ..Default::default()
     };
-    note::put(&v, put, true).await.unwrap();
+    concept::put(&v, "feed", put, true).await.unwrap();
     assert_eq!(feed::pull(&v, None).await.unwrap().waiting, std::slice::from_ref(&f.path()));
 
     let r = feed::pull(&v, Some(f.path())).await.unwrap();

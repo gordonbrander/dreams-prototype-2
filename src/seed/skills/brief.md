@@ -1,7 +1,7 @@
 ---
-dreams.skill:
-  name: brief
-  description: "Make a daily brief: food for thought that brings back ideas from the user's notes, with today's intention as its theme. Use when the user asks for a brief or a daily review."
+_concept: skill
+name: brief
+description: "Make a daily brief: food for thought that brings back ideas from the user's notes, with today's intention as its theme. Use when the user asks for a brief or a daily review."
 ---
 # Daily brief
 
@@ -10,15 +10,15 @@ A brief is a short page of food for thought for one day. It brings back ideas fr
 ## Make a brief
 
 1. Find the theme.
-   - Find today's local date. Call `get_note` with the date plus `.md`, for example `2026-09-23.md`. See the daily-note skill.
-   - If the note has a `dreams.daily/intention`, use it as the theme.
+   - Find today's local date. Call `get` with the date plus `.md`, for example `2026-09-23.md`, and `concept` set to `daily`. See the daily-note skill.
+   - If the note has an `intention`, use it as the theme.
    - If not, call `changes`, or `search` with no `q`, to find the notes the user changed recently. Find one theme in them.
 2. Find notes. Call `search` many times, and use `backlinks`, `neighbors`, and the dialog skill to follow links:
    - `search` finds keywords, not meanings. Use one or two words in each query.
    - Search for the words in the theme. Then search for synonyms and related words.
-   - Use only the user's own notes. Do not use daily notes, runs, tasks, runners, skills, prompts, or schemas.
+   - Use only the user's own notes. Do not use daily notes, runs, tasks, runners, skills, prompts, or feed items.
    - If yesterday's daily note has a `## Brief` section, do not use the notes it links to.
-   - Call `get_note` to read the notes that you select.
+   - Call `get` to read the notes that you select.
 3. Write the brief in Markdown, with the sections in "Brief sections".
 
 ## Brief sections

@@ -23,4 +23,6 @@ pub struct Prompt {
     pub description: Description,
     pub content: note::Content,
     pub updated: Option<note::Updated>,
+    pub title: Option<note::Title>,
+    pub tag: Option<note::Tag>,
 }

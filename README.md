@@ -6,7 +6,7 @@ You write Markdown. Your agents write Markdown too, or plain facts. Both are sto
 
 It is one Rust binary. There is no server, and your data stays on your disk and in the remotes you choose.
 
-> **Status: experimental.** Dreams is built on [DialogDB](https://github.com/dialog-db/dialog-db) 0.4.0-rc.2, which changes most days and promises no migrations. The database format can change between builds of dreams. Keep an export (`dreams export`) of anything you care about.
+> **Status: experimental.** Dreams is built on [DialogDB](https://github.com/dialog-db/dialog-db) 0.4.0-rc.2, which changes most days and promises no migrations. The database format can change between builds of dreams. Keep a sync remote of anything you care about.
 
 ## Build
 
@@ -36,25 +36,21 @@ dreams note get notes/sleep.md
 
 The vault is the folder `~/.dreams`. Pass `--vault DIR` or set `DREAMS_VAULT` to use another one. `init` creates the vault and seeds the built-in runners, skills, prompts, and tasks. Any other command also creates the vault on first use.
 
-`note get` prints the note with every fact about it:
+`note get` prints the note as a document of its concept, here `note`, in its path's format. Keys starting with `_` are the document's own: which concept it is, and which entity:
 
 ```
 ---
-dreams.note:
-  by: did:key:z6MksY6f…
-  created: 1792316677225
-  dangling:
-  - notes/caffeine.md
-  path: notes/sleep.md
-  tag:
-  - habits
-  - health
-  title: Sleep
-  updated: 1792316677226
-entity: did:key:z6Mk6zmj…
+_concept: note
+_entity: did:key:z6Mk6zmj…
+tag:
+- habits
+- health
+title: Sleep
 ---
 Naps after 3pm hurt my sleep. See [[notes/caffeine.md]].
 ```
+
+`note get --raw` prints every fact about it instead, by relation, with the ones dreams maintains: `link`, `dangling`, `created`, `updated`, `by`.
 
 `notes/caffeine.md` does not exist yet, so the link is recorded as `dangling`. Create that note, and the link resolves by itself:
 
@@ -65,7 +61,7 @@ title: Caffeine
 ---
 Coffee after noon is a bad idea.
 EOF
-dreams note get notes/sleep.md      # dangling is gone; link: [did:key:…]
+dreams note get --raw notes/sleep.md   # dangling is gone; link: [did:key:…]
 ```
 
 Then give your agents the vault:
@@ -96,7 +92,7 @@ A few ideas explain most of dreams.
 
 **Writes always land.** There are no revision numbers to send back, and no "stale write" errors. If two devices change the same value without seeing each other, a sync keeps both values, and dreams shows that as a [conflict](#conflicts) for you or an agent to settle.
 
-**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of relations is a *concept*. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
+**Kinds are structural.** Nothing records "this entity is a task". An entity is a task because it has the task relations (`dreams.task/runner`, `every`, `prompt`). Such a named set of fields over attributes is a *concept*: a lens, so one entity can be a task and a note at once. A relation (`dreams.note/title`) is only a name; an *attribute* is a relation read under a type and a pick, and one relation may be read as several. The built-ins share note's attributes: `title` is the same attribute in every concept that has one. Writes go through a concept, which checks them. You can define your own; see [Your own kinds of things](#your-own-kinds-of-things).
 
 **Two repositories.** `vault` holds everything that syncs. `local` holds what belongs to one device: which tasks run here, their schedules and leases, and the remotes. `local` never syncs.
 
@@ -122,7 +118,7 @@ In Markdown, the text after the frontmatter is `content`. In the frontmatter:
   This writes `me.health/half-life-hours = 5`.
 - Any other key goes in the domain `dreams.json`.
 
-`note put` on a path that exists updates that note. Send only what you want to change: relations you leave out keep their values. The output of `note get` is valid input, so this is a full edit cycle:
+`note put` on a path that exists updates that note. A document with a `_concept` key is that concept's fields, all of them: a field it leaves out is cleared, and relations outside the concept keep their values. A document without one writes only the keys it has. The output of `note get` is valid input, so this is a full edit cycle:
 
 ```
 dreams note get notes/sleep.md > sleep.md
@@ -130,7 +126,7 @@ $EDITOR sleep.md
 dreams note put notes/sleep.md sleep.md
 ```
 
-To rename a note, put its file at the new path. The `entity` line in the frontmatter says which note it is:
+To rename a note, put its document at the new path. The `_entity` line says which note it is:
 
 ```
 dreams note get notes/caffeine.md > c.md
@@ -180,11 +176,13 @@ me.recipes:
 EOF
 ```
 
-When the shape settles, name it. A *schema note* is a note under `schemas/`, with the tag `schema`, whose content is a concept in Dialog's notation:
+When the shape settles, name it: a concept, in Dialog's notation. Reuse attributes that exist (here note's `path` and `title`), so search and other concepts read them too:
 
 ```yaml
 description: A recipe
 with:
+  path: {the: dreams.note/path, as: "text:", description: Where the note lives}
+  title: {the: dreams.note/title, as: "text:", description: The dish, optional: true}
   servings:
     the: me.recipes/servings
     as: "natural:"
@@ -194,20 +192,24 @@ with:
     optional: true
 ```
 
-An agent writes one with the `define` tool. From then on, queries can use the concept by name (`{"concept": "schemas/recipe.yaml"}`), and `put_note` with `concept` refuses notes that lack a required field. Entities that do not fit simply do not match. Nothing is migrated or deleted.
+```
+dreams concept define recipe recipe.yaml
+```
 
-`dreams describe` is the map of the vault. It lists every relation in use with its type, pick, and count; every concept; and every installed rule. A relation that no concept declares is marked `undeclared`, with the types seen and `multi: true` when some entity holds more than one value. Agents call it before they write, so that the same kind of thing does not get two names.
+Agents do the same with the `define_concept` tool. The name is a fact on the concept's own entity (`concept:<hash>` of its attributes), so it syncs like any other. From then on, queries can use the concept by name (`{"concept": "recipe"}`), and `put` with `concept: recipe` writes only its fields, checks their types, and refuses a write that leaves out a required field. A field over a relation that another concept already declares should copy its type and pick, so both read the same facts the same way; one that reads it otherwise is defined, with a warning. Entities that do not fit simply do not match. Nothing is migrated or deleted.
+
+`dreams describe` is the map of the vault. It lists every concept by name and description; every relation in use with its type, pick, and count, and every relation a rule derives; and every installed rule. A relation that no concept declares is marked `undeclared`, with the types seen and `multi: true` when some entity holds more than one value. Agents call it before they write, so that the same kind of thing does not get two names.
 
 By convention, use the domain the person names. If there is none, use `me.<kind>`, such as `me.recipes`. Do not write in `dialog.*` (Dialog's own) or `dreams.*` (dreams'), except through the dreams tools.
 
 ## Asking questions: queries
 
-`dreams query FILE` (or `-` for stdin) runs a Datalog rule in Dialog's *formal notation*, as JSON or YAML. It runs once and installs nothing. The result is one JSON object per row.
+`dreams query FILE` (or `-` for stdin) runs a Datalog query in Dialog's *formal notation*, as JSON or YAML. It runs once and installs nothing. The result is one JSON object per row: every binding of the `find` variables.
 
 Notes with a dangling link, and their paths:
 
 ```yaml
-deduce: {find: [note, path, target]}
+find: [note, path, target]
 when:
   - assert: {with: {is: {the: dreams.note/dangling, as: "text:", pick: "all:"}}}
     where: {this: {"?": {name: note}}, is: {"?": {name: target}}}
@@ -222,10 +224,11 @@ dreams query dangling.yaml
 
 Each premise under `when` matches facts of one relation. `{"?": {"name": "note"}}` is a variable. A variable used in two premises joins them. A plain value, such as `is: health`, filters.
 
-dreams adds two shorthands, and passes everything else to Dialog as it is:
+dreams passes the premises to Dialog as they are, with one shorthand:
 
-- `deduce: {find: [a, b]}` names the result columns.
-- `{assert: {concept: task}, where: {…}}` matches a whole concept: a built-in name (`note`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or a schema note path.
+- `{assert: {concept: task}, where: {…}}` matches a whole concept by name: a built-in (`note`, `daily`, `task`, `runner`, `run`, `feed`, `feed-item`, `skill`, `prompt`, `bookmark`) or one defined in the vault.
+
+With `deduce` (a concept) in place of `find`, a query dry-runs a rule: it returns what the rule would derive.
 
 Queries can also use `unless` (negation), comparisons (`==`, `<`, `>=`, `text/like`), and `reduce` (`count`, `count-distinct`, and so on). They time out after 5 seconds, and return 100 rows unless you pass `--limit`.
 
@@ -272,19 +275,21 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 | `describe` | The map: relations in use, concepts, rules. Start here. |
 | `query` | A Datalog rule in formal notation, run once, read-only. |
 | `search` | Full-text search, with `tag`, `prefix`. |
-| `get_note` | A note by path, `dreams://` URI, or entity, as Markdown with frontmatter. |
-| `put_note` | Create or update by `path` or `entity`: `title`, `content`, `tags`, `fields` (`{relation: value}`). Optional `concept` validates; optional `expect_updated` refuses the write if the note changed since you read it. |
-| `delete_note` | Retract every fact of a note. |
-| `transact` | Assert and retract raw facts in one commit. |
-| `define` | Write a concept as a schema note, or install a rule. |
+| `get_concept` | A concept's fields, each an attribute. |
+| `get` | An entity by path, `dreams://` URI, or entity: its stored facts, or with `concept`, its fields by name (derived ones too). |
+| `put` | Write through a `concept` (`note` for a plain note): `fields` by name, checked. Finds by `path` or `entity`, or creates. Optional `expect_updated` refuses the write if it changed since you read it. |
+| `delete` | Retract every fact of an entity. |
+| `transact` | Assert and retract raw facts in one commit, for facts no concept covers. |
+| `define_concept` | Name a new kind of thing. |
+| `define_rule` | Install a rule that derives attributes. |
 | `backlinks`, `neighbors` | The link graph around a note. |
 | `history` | Every value a note's relations have held. |
 | `changes` | Notes updated since a time. |
-
-`search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
 | `list_conflicts`, `resolve_conflict` | See [Conflicts](#conflicts). |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | See [Dreaming](#dreaming-scheduled-tasks). |
 | `feed`, `pull_feeds` | See [Feeds](#feeds). |
+
+`search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
 
 `query`, `describe`, and `search` take an optional `vault`: the petname of a vault you follow.
 
@@ -486,20 +491,22 @@ The followed vault is a read-only replica, which the daemon keeps fresh, with it
 ```
 dreams import ~/old-notes                   # every .md, .json, .yaml, .yml under the folder
 dreams import api-dump.json --domain me.github
-dreams export ~/backup                      # every note, written back to its path
+dreams export ~/notes                       # every note, at its path, as its concept's fields
+dreams export ~/links --concept bookmark    # only bookmarks
 ```
 
 A file's path relative to the folder is its note's path. Importing again updates the same notes. In JSON and YAML:
 
 - `title`, `content`, and `tags` are the note's fields.
-- A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `export` and `note get` write.
+- `_concept: <name>` makes the document that concept's fields by name, checked like a write through it. An entity field takes a path: `runner: runners/claude.json`. `_entity` names the entity, so a document keeps its id when imported elsewhere, and renames its note when put at a new path. A concept's field names never start with `_`.
+- A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `note get --raw` writes.
 - A string `dreams:///<path>` is a link to the note at that path.
 - Other keys go in the `--domain` (default `dreams.json`), as `<domain>/<key in kebab-case>`. A key that is not a valid relation name is reported and skipped, not renamed.
 - An array of values is a set: one fact per value. **Order and duplicates are lost.**
 - A nested object, or a list of objects, becomes a child entity linked from the parent, with an id derived from the parent and the key, so a re-import updates it. Lists of objects keep their order.
 - `null` writes nothing.
 
-Export writes the facts back as nested JSON, YAML, or Markdown. It is faithful to the facts, not to the original bytes.
+Export is for other programs and for editing: each note is written as a document of one concept, in the format its path names. The concept is the one the note was last written through (a write through `note` leaves it), or `note` if there is none or the note no longer matches it. Values that dreams maintains or that only rules derive, such as a daily note's `date`, are left out, and so are facts outside the concept. Import the folder again and every document is written back through its concept, so exporting again gives the same files. To copy everything, sync the vault (Dialog replicates every fact).
 
 ## Where things live
 
@@ -547,7 +554,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   serve | mcp-json                            MCP over stdio; print the host's server entry
 
   note put <path> [FILE]                      create or update (Markdown, JSON, or YAML by extension)
-  note get <path | dreams://… | did:key:…>
+  note get <path | dreams://… | did:key:…> [--raw]
   note list [--tag T] [--prefix P] [--limit N]
   note search <q> [--tag T] [--prefix P] [--peer NAME] [--limit N]
   note history <note> [--attribute A]
@@ -560,7 +567,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   changes [--since MS] [--limit N]
   doctor                                      husks, path collisions, set-aside rules
   reindex
-  import <dir|file> [--domain D] | export <dir>
+  import <dir|file> [--domain D] | export <dir> [--concept C]
 
   task add <path> --runner R --every 1h --prompt TEXT|- [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR]
   task list | deploy [<task>] [--yes] | disable <task> | rm <task>

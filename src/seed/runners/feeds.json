@@ -1,12 +1,11 @@
 {
+  "_concept": "runner",
   "title": "Pull every feed",
-  "dreams.runner": {
-    "command": [
-      "{exe}",
-      "--json",
-      "feed",
-      "pull"
-    ],
-    "timeout": "10m"
-  }
+  "command": [
+    "{exe}",
+    "--json",
+    "feed",
+    "pull"
+  ],
+  "timeout": "10m"
 }
