@@ -91,24 +91,9 @@ Bodies for common services:
 
 Then write a task with `runner` set to the webhook's path, `every`, and a `when` query whose `find` names the columns the body uses. Each new row sends one request. `$NAME` values come from an env file that only the user sets: tell the user to add the line `NAME=value` to a file, for example `~/.dreams.env`, and to run `dreams daemon install --env ~/.dreams.env` in a terminal. Then call `deploy_task`: the user sees the request with the names, not the values.
 
-## Write a plugin
+## Plugins
 
-A plugin is sandboxed Luau code that a task or an agent can run: for example, call an API and write what comes back as notes. Use one when a webhook is not enough and an agent is too slow or costly. It is a folder, for example `plugins/<name>/`, with a `plugin.yaml` and `.lua` files. Write them with `put`: `concept` `note`, the file's text as `content`.
-
-`plugin.yaml` (`_concept: plugin`) lists everything the plugin may do. It can do nothing else:
-- `name`: lowercase letters, digits and `-`. `api: 1`.
-- `hosts`: the hostnames it may fetch from, over HTTPS only. `secrets`: `NAME: host`, for `$NAME` in a URL or header.
-- `read`: `all`, or `{allow: [prefix/], deny: [prefix/]}`. `write`: `{allow: [prefix/]}`. Not its own folder. Ask for the least you need: the user sees a warning when a plugin can both read the vault and reach the network.
-- `main` or `tools`: `{description, input, output}` with JSON Schemas. Each tool becomes an MCP tool `<name>_<tool>` once deployed.
-- `limits` (optional): `timeout`, `memory`, `requests`, `response`.
-
-`main.lua` returns `{ main = function(input, ctx) ... end, tools = { name = function(input, ctx) ... end } }`. `require("lib/x")` loads `lib/x.lua` from the plugin's folder. The host modules are `require("@dreams/http")` (`fetch{method, url, headers, query, json, body}` returns `{status, ok, headers, body}`), `@dreams/vault` (`get`, `list`, `search`, `query`, `put`, `delete`), `@dreams/json`, `@dreams/log`, `@dreams/time`, `@dreams/html`, `@dreams/url`, `@dreams/hash` and `@dreams/base64`. `print` logs. There is no `os`, `io` or `load`. A request or a path outside the manifest stops the plugin.
-
-Test it before you ask for a deploy. `dreams plugin check plugins/<name>` prints `ok` or the first error. `dreams plugin invoke plugins/<name> --dry-run --input '{...}'` runs it with no network and no writes, and lists what it would write.
-
-You cannot deploy a plugin. Call `deploy_plugin` with its folder: the user sees its grants and every line of its code, and confirms. If your client cannot ask, give the user the command `dreams plugin deploy plugins/<name>`, and tell them to add `--env ~/.dreams.env` if it uses secrets; they add each secret to that file as `NAME=value`. An edit runs only after the next deploy.
-
-To run a plugin on a schedule, write a task whose `runner` is the plugin's `plugin.yaml`, with `input` (a JSON object whose `{column}`s are filled from each new row of the `when` query) and optional `entry` (a tool's name; default `main`).
+A plugin is sandboxed Luau code that tasks and agents can run after the user deploys it. To install, deploy or create a plugin, or to run one from a task, read the plugins skill (skill://plugins/SKILL.md).
 
 ## Packs
 

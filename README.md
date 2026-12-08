@@ -309,6 +309,7 @@ Notes with `dreams.skill/name` are served as skills (`skill://<name>/SKILL.md`, 
 |---|---|
 | `dreams` | How the vault works, and how to set up tasks, runners, feeds, skills, and prompts |
 | `dialog` | Queries, facts, concepts, and rules |
+| `plugins` | How to install, deploy, and write plugins |
 | `daily-note` | A note per day at `YYYY-MM-DD.md`, with an intention |
 | `bookmark` | Save a web page as a note, with a summary |
 | `brief` | A daily page of food for thought, made from your own notes |
@@ -462,6 +463,8 @@ A dry run writes nothing and sends nothing but GET and HEAD; a plugin that isn't
 - **Tasks.** A task's runner can be a plugin: `dreams task add tasks/t.json --runner plugins/exa --every 1h --when q.json --input '{"q": "{title}"}'`. With `when`, it runs once per new row; a failed row is retried alone.
 - **Agents.** `dreams serve` offers each deployed plugin's tools as `<plugin>_<tool>`. For their secrets, add `--env`: `claude mcp add-json dreams "$(dreams mcp-json --env ~/.dreams.env)"`. A task's agent gets the daemon's `--env`. An agent that can read files outside a sandbox can read that file too.
 - **Packs** can ship plugins. Deploy them like any other.
+
+[docs/plugins.md](docs/plugins.md) is a guide to adding, deploying and writing plugins, and to asking agents to write them.
 
 ## Feeds
 

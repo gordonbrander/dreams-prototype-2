@@ -1025,3 +1025,24 @@ async fn the_deploy_text_flags_read_plus_network_and_marks_new_grants() {
     assert!(text.contains("reads:    the whole vault (including queries)"), "{text}");
     assert!(text.contains(&format!("missing secret: KEY (not in {})", env.display())), "{text}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plugins_skill_example_passes_its_checks() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let skill = include_str!("../src/seed/skills/plugins.md");
+    let block =
+        |lang: &str| skill.split(&format!("```{lang}\n")).nth(1).unwrap().split("```").next().unwrap().to_string();
+    files(&v, &[("plugins/example/plugin.yaml", &block("yaml")), ("plugins/example/main.lua", &block("lua"))]).await;
+    let plan = plugin::plan(&v, "plugins/example", None).await.unwrap();
+    assert!(plan[0].describe().contains("secrets:  EXAMPLE_API_KEY → api.example.com"), "{}", plan[0].describe());
+    let input = json!({"id": "1", "title": "One", "body": "Text"});
+    let dry = plugin::Options { dry_run: true, ..Default::default() };
+    let o = plugin::invoke(&v, "plugins/example", "main", input.clone(), Caller::Cli, dry).await.unwrap();
+    assert_eq!(o.writes, ["put example/1.md (note)"], "{o:?}");
+    plugin::apply(&v, &plan).await.unwrap();
+    let o = invoke(&v, "example", input).await;
+    assert_eq!(o.output, Some(json!({"path": "example/1.md"})), "{o:?}");
+    let n = dreams::entity::get(&v, "example/1.md").await.unwrap();
+    assert_eq!((n.text(dreams::note::TITLE), n.text(dreams::note::CONTENT)), (Some("One"), Some("Text")));
+}

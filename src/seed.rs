@@ -33,6 +33,7 @@ pub const FILES: &[(&str, &str)] = &[
     seed!("runners/feeds.json"),
     seed!("skills/dreams.md"),
     seed!("skills/dialog.md"),
+    seed!("skills/plugins.md"),
     seed!("skills/daily-note.md"),
     seed!("skills/bookmark.md"),
     seed!("skills/brief.md"),

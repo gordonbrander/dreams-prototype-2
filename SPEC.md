@@ -646,6 +646,7 @@ A path is checked where the entity lives now, so an entity id or a put with `_en
 - skills:
   - `dreams`: how the vault works, tasks, runners and feeds. It points to `dialog` for queries.
   - `dialog`: queries, writing facts, open-ended concepts and rules (§5.5, §8.3).
+  - `plugins`: how to install, deploy and write plugins (§10.7).
   - `daily-note`, `bookmark`, `brief`.
 - prompts: `daily`, `intention`, `bookmark`, `brief`
 - dormant tasks: `tasks/brief.json`, `tasks/pull-feeds.json`
