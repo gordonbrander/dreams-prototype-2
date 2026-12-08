@@ -395,7 +395,7 @@ That is 22 tools, against the spike's 15. `search_docs`, `get_doc`, `put_doc`, `
 MCP **skills** and **prompts** are served as in the spike:
 - skills at `skill://<name>/SKILL.md`;
 - prompt entities as MCP prompts;
-- prompt list changes on the `subscriptions/listen` stream. Notes are not resources: they would crowd hosts' pickers, and tracking them meant rescanning the vault.
+- prompt and skill list changes on the `subscriptions/listen` stream, as `prompts/list_changed` and `resources/list_changed`. The stream checks the vault head every 15 seconds and re-reads prompts and skills only when it has moved. Notes are not resources: they would crowd hosts' pickers, and tracking them meant rescanning the vault.
 
 ### 8.3 The `query` tool in detail
 
