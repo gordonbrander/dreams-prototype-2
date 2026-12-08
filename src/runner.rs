@@ -100,11 +100,20 @@ pub struct Context {
     pub skills: PathBuf,
     /// The names of the skills the agent gets; None for every skill.
     pub skill_names: Option<Vec<String>>,
+    /// The daemon's env file, passed to the agent's `serve` for plugin tools.
+    pub env_file: Option<PathBuf>,
 }
 
 impl Context {
     /// A context with a fresh scratch folder for `{mcp}` and `{out}`.
-    pub fn new(vault: &Path, task: &str, run: &str, session: &str, skill_names: Option<Vec<String>>) -> Result<Context> {
+    pub fn new(
+        vault: &Path,
+        task: &str,
+        run: &str,
+        session: &str,
+        skill_names: Option<Vec<String>>,
+        env_file: Option<PathBuf>,
+    ) -> Result<Context> {
         let scratch = std::env::temp_dir().join(format!("dreams-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(scratch.join("skills"))?;
         let ctx = Context {
@@ -117,6 +126,7 @@ impl Context {
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dreams")),
             skills: scratch.join("skills"),
             skill_names,
+            env_file,
         };
         std::fs::write(&ctx.mcp, ctx.mcp_config())?;
         Ok(ctx)
@@ -182,7 +192,13 @@ impl Context {
     }
 
     pub fn mcp_config(&self) -> String {
-        json!({ "mcpServers": { "dreams": crate::mcp::server_entry(&self.exe, &self.vault, Some(&self.session), self.skill_names.as_deref().unwrap_or_default()) } })
+        json!({ "mcpServers": { "dreams": crate::mcp::server_entry(
+            &self.exe,
+            &self.vault,
+            Some(&self.session),
+            self.skill_names.as_deref().unwrap_or_default(),
+            self.env_file.as_deref(),
+        ) } })
             .to_string()
     }
 }
@@ -271,7 +287,7 @@ pub fn last_message(out_file: &Path, stdout: &[u8]) -> Vec<u8> {
 /// return its last message. A command that does not start, times out, or
 /// exits non-zero is an error.
 pub async fn invoke(runner: &Runner, vault: &Path, name: &str, prompt: &str) -> Result<String> {
-    let ctx = Context::new(vault, name, "", name, None)?;
+    let ctx = Context::new(vault, name, "", name, None, None)?;
     let cwd = work_dir(vault, None);
     std::fs::create_dir_all(&cwd)?;
     let timeout = Duration::from_secs(runner.timeout_secs()?);
@@ -300,6 +316,7 @@ mod tests {
             exe: "/bin/dreams".into(),
             skills: "/tmp/r/skills".into(),
             skill_names: None,
+            env_file: None,
         }
     }
 

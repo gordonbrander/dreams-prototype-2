@@ -833,9 +833,18 @@ async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option
 }
 
 /// Run a runner's command: its last message, why it failed, and its exit code.
-async fn run_command(vault: &Vault, eval: &Evaluation, task: &Task, r: &Runner, run: &str) -> Result<(String, Vec<String>, Option<i32>)> {
+async fn run_command(
+    vault: &Vault,
+    eval: &Evaluation,
+    task: &Task,
+    r: &Runner,
+    run: &str,
+    env: Option<&std::path::Path>,
+) -> Result<(String, Vec<String>, Option<i32>)> {
     let context = task.this.to_string();
-    let ctx = Context::new(&vault.dir, &task.path.0, run, &context, task.skills()?)?;
+    // The agent's tools run plugins with the daemon's secrets.
+    let env_file = env.map(std::path::absolute).transpose()?;
+    let ctx = Context::new(&vault.dir, &task.path.0, run, &context, task.skills()?, env_file)?;
     ctx.write_skills(&crate::skill::list(vault).await?)?;
     let cwd = runner::work_dir(&vault.dir, task.cwd.as_ref().map(|c| c.0.as_str()));
     let (outcome, timeout) = match std::fs::create_dir_all(&cwd) {
@@ -963,7 +972,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool, env: 
     let (mut content, errors, exit_code, delivered) = match &eval.runner {
         None => (String::new(), vec![eval.error.clone().unwrap_or_default()], None, None),
         Some(Executor::Command(r)) => {
-            let (content, errors, code) = run_command(vault, eval, task, r, &pending.run).await?;
+            let (content, errors, code) = run_command(vault, eval, task, r, &pending.run, env).await?;
             (content, errors, code, None)
         }
         Some(Executor::Webhook(h)) => {

@@ -60,10 +60,17 @@ enum Command {
         /// Offer only this skill, by name (repeat for more). Default: every skill.
         #[arg(long)]
         skill: Vec<String>,
+        /// Plugin tools read their secrets from this env file. An agent that can read files can read it too.
+        #[arg(long)]
+        env: Option<PathBuf>,
     },
     /// Print how a host starts `serve` on this vault, as one `mcpServers` entry.
     /// For example: claude mcp add-json dreams "$(dreams mcp-json)"
-    McpJson,
+    McpJson {
+        /// Pass this env file to `serve`, for plugin tools' secrets.
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
     /// Notes: entities with a path.
     #[command(subcommand)]
     Note(NoteCmd),
@@ -599,16 +606,17 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let v = open(&dir, &cli.session).await?;
             report(out, json, seed::seed(&v).await?)?;
         }
-        Command::Serve { skill } => {
+        Command::Serve { skill, env } => {
             install_tracing("warn");
             let v = open(&dir, &cli.session).await?;
             let search = Search::open(&dir)?;
-            mcp::serve(v, search, skill).await?;
+            mcp::serve(v, search, skill, env).await?;
         }
-        Command::McpJson => {
+        Command::McpJson { env } => {
             let exe = std::env::current_exe()?;
             let session = (cli.session != "dreams").then_some(cli.session.as_str());
-            print_json(out, &mcp::server_entry(&exe, &dir, session, &[]))?;
+            let env = env.map(std::path::absolute).transpose()?;
+            print_json(out, &mcp::server_entry(&exe, &dir, session, &[], env.as_deref()))?;
         }
         Command::Note(cmd) => note_cmd(cmd, &open(&dir, &cli.session).await?, &dir, stdin, out, json).await?,
         Command::Query { file, limit } => {

@@ -943,3 +943,15 @@ async fn a_plugin_s_own_writes_do_not_wake_its_task() {
     let report = dreams::task::tick_with(&v, &mut watches, None).await.unwrap();
     assert!(report.fired.is_empty(), "the plugin's own rows don't wake it: {report:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_refuses_a_tool_name_taken_by_a_built_in() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let manifest = "tools:\n  tasks: {description: Shadows list_tasks}\n";
+    plugin(&v, "list", manifest, &[("main.lua", "return { tools = { tasks = function() return {} end } }")]).await;
+    let plan = plugin::plan(&v, "plugins/list", None).await.unwrap();
+    let e = plugin::apply(&v, &plan).await.unwrap_err();
+    assert!(e.to_string().contains("tool name list_tasks is taken by a built-in tool"), "{e}");
+    assert!(plugin::deployed(&v).await.unwrap().is_empty());
+}
