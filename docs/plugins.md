@@ -46,9 +46,9 @@ To see all the plugins in your vault, run `dreams plugin list`. The `STATUS` col
 | `deployed (changed)` | Someone changed the plugin after the deploy. The deployed version continues to run. |
 | `disabled` | You stopped the plugin on this device. |
 
-## Enabling plugins (deploy)
+## Deploy plugins
 
-To enable a plugin, you deploy it. The deploy freezes the manifest and the code as a version. Only this version runs.
+A plugin runs only after you deploy it. The deploy freezes the manifest and the code as a version. Only this version runs.
 
 ### Check the plugin
 
