@@ -107,3 +107,113 @@ fn import_export_and_mcp_json() {
     let _ = std::fs::remove_dir_all(src);
     let _ = std::fs::remove_dir_all(out);
 }
+
+/// A copy of the demo pack to change, under `dir`.
+fn demo_pack(dir: &std::path::Path) -> std::path::PathBuf {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packs/demo");
+    let to = dir.join("demo-pack");
+    for entry in walk(&from) {
+        let dest = to.join(entry.strip_prefix(&from).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(&entry, dest).unwrap();
+    }
+    to
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out
+}
+
+#[test]
+fn a_pack_installs_upgrades_and_uninstalls() {
+    let s = Sandbox::new();
+    let tmp = Sandbox::new();
+    std::fs::create_dir_all(&tmp.dir).unwrap();
+    let pack = demo_pack(&tmp.dir);
+    let dir = pack.to_str().unwrap();
+
+    // A note of the user's at a pack path is left alone.
+    s.ok(&["note", "put", "packs/demo/extra.md"], "mine\n");
+    std::fs::write(pack.join("extra.md"), "from the pack\n").unwrap();
+    let r = s.json(&["pack", "install", dir], "");
+    assert!(r["skipped"][0].as_str().unwrap().starts_with("packs/demo/extra.md: not from pack demo"), "{r}");
+    assert!(s.ok(&["note", "get", "packs/demo/extra.md"], "").contains("mine"));
+
+    // Links resolve in the pack first, then in the vault; everything links its pack.
+    let task = s.json(&["note", "get", "packs/demo/tasks/hello.json"], "");
+    assert_eq!(task["runner"], "packs/demo/runners/echo.json");
+    assert_eq!(task["skills"], serde_json::json!(["demo-hello"]));
+    let pack_entity = s.json(&["note", "get", "packs/demo/manifest.yaml"], "")["_entity"].clone();
+    let raw = s.ok(&["note", "get", "--raw", "packs/demo/skills/demo-hello.md"], "");
+    assert!(raw.contains(pack_entity.as_str().unwrap()), "{raw}");
+    assert_eq!(s.json(&["pack", "list"], "")[0]["name"], "demo");
+
+    // The pack's concept and rule work.
+    s.ok(&["note", "put", "notes/c.json"], r#"{"_concept": "demo-claim", "text": "Sky is blue", "source": "me"}"#);
+    let sourced = s.json(&["query", "-"], r#"{"find": ["s"], "when": [{"assert": {"with": {"is": {"the": "demo.claim/sourced", "as": "text:"}}}, "where": {"this": {"?": {"name": "c"}}, "is": {"?": {"name": "s"}}}}]}"#);
+    assert_eq!(sourced[0]["s"], "me");
+
+    // The deploy shows the task's skills.
+    let plan = s.ok(&["task", "deploy", "packs/demo/tasks/hello.json", "--yes"], "");
+    assert!(plan.contains("skills:  demo-hello"), "{plan}");
+
+    // Edits here survive a reinstall; a rename stays put; --force takes them back.
+    s.ok(&["note", "put", "packs/demo/skills/demo-hello.md"], "---\n_concept: skill\nname: demo-hello\ndescription: Hi.\n---\nSay hi.\n");
+    let notify = s.ok(&["note", "get", "packs/demo/tasks/notify.json"], "");
+    s.ok(&["note", "put", "mine/notify.json"], &notify);
+    let r = s.json(&["pack", "install", dir], "");
+    let skipped = r["skipped"].to_string();
+    assert!(skipped.contains("demo-hello.md: edited here"), "{r}");
+    assert!(skipped.contains("notify.json (now mine/notify.json): edited here"), "{r}");
+    assert!(s.ok(&["note", "get", "packs/demo/skills/demo-hello.md"], "").contains("Say hi."));
+    s.ok(&["pack", "install", "--force", dir], "");
+    assert!(s.ok(&["note", "get", "packs/demo/skills/demo-hello.md"], "").contains("Say hello back."));
+    assert!(s.ok(&["note", "get", "packs/demo/tasks/notify.json"], "").contains("Notify"));
+
+    // A pack link to a note renamed here follows it.
+    let echo = s.ok(&["note", "get", "packs/demo/runners/echo.json"], "");
+    s.ok(&["note", "put", "mine/echo.json"], &echo);
+    let r = s.json(&["pack", "install", dir], "");
+    assert!(r["skipped"].to_string().contains("echo.json (now mine/echo.json): edited here"), "{r}");
+    assert_eq!(r["errors"], serde_json::Value::Null, "{r}");
+    assert!(r["written"].as_array().unwrap().iter().all(|w| w["error"].is_null()), "{r}");
+    assert_eq!(s.json(&["note", "get", "packs/demo/tasks/hello.json"], "")["runner"], "mine/echo.json");
+    s.ok(&["pack", "install", "--force", dir], "");
+    assert_eq!(s.json(&["note", "get", "packs/demo/tasks/hello.json"], "")["runner"], "packs/demo/runners/echo.json");
+
+    // What the pack drops is removed; a removed task stops.
+    std::fs::remove_file(pack.join("tasks/hello.json")).unwrap();
+    std::fs::remove_file(pack.join("rules/sourced.yaml")).unwrap();
+    let r = s.json(&["pack", "install", dir], "");
+    let removed = r["removed"].to_string();
+    assert!(removed.contains("packs/demo/tasks/hello.json") && removed.contains("rule:"), "{r}");
+    assert!(!s.ok(&["task", "list"], "").contains("hello.json"));
+
+    // Uninstall removes the pack; agent data and notes edited here stay.
+    s.ok(&["note", "put", "packs/demo/webhooks/alert.json"], r#"{"_concept": "webhook", "url": "https://example.invalid/mine"}"#);
+    let r = s.json(&["pack", "uninstall", "demo"], "");
+    assert!(r["kept"].to_string().contains("alert.json"), "{r}");
+    assert_eq!(s.json(&["pack", "list"], ""), serde_json::json!([]));
+    assert!(s.run(&["note", "get", "packs/demo/runners/echo.json"], "").0 != 0);
+    assert!(s.run(&["concept", "get", "demo-claim"], "").0 != 0);
+    assert!(s.ok(&["note", "get", "--raw", "notes/c.json"], "").contains("Sky is blue"));
+    assert!(s.ok(&["note", "get", "packs/demo/webhooks/alert.json"], "").contains("mine"));
+}
+
+#[test]
+fn plain_import_keeps_random_ids_and_packs_derive_theirs() {
+    let (a, b) = (Sandbox::new(), Sandbox::new());
+    let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packs/demo");
+    let id = |s: &Sandbox, p: &str| s.json(&["note", "get", p], "")["_entity"].clone();
+    for s in [&a, &b] {
+        s.ok(&["pack", "install", pack.to_str().unwrap()], "");
+        s.ok(&["import", pack.join("runners/echo.json").to_str().unwrap()], "");
+    }
+    assert_eq!(id(&a, "packs/demo/runners/echo.json"), id(&b, "packs/demo/runners/echo.json"));
+    assert_ne!(id(&a, "echo.json"), id(&b, "echo.json"));
+}

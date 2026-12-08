@@ -25,6 +25,7 @@ pub mod deploy;
 pub mod entity;
 pub mod http;
 pub mod webhook;
+pub mod pack;
 
 pub use note::Note;
 pub use task::{Task, TaskVersion};
@@ -60,6 +61,7 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
         ("bookmark", notation::<Bookmark>()),
         ("daily", notation::<Daily>()),
         ("concept", notation::<concept::Definition>()),
+        ("pack", notation::<pack::Manifest>()),
     ]
 }
 
@@ -67,11 +69,14 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
 /// and concept writes take JSON for them.
 // ponytail: a fixed list, so user concepts can't opt in; the upgrade is a
 // dreams.attribute/format fact on the attribute's identity, seeded from this.
-pub const JSON_TEXT: [&str; 4] = [crate::runner::COMMAND, crate::task::WHEN, crate::webhook::HEADER, crate::webhook::BODY];
+pub const JSON_TEXT: [&str; 5] = [crate::runner::COMMAND, crate::task::WHEN, crate::task::SKILLS, crate::webhook::HEADER, crate::webhook::BODY];
 
 /// Built-in attributes that belong to no concept, in formal notation.
 pub fn attributes() -> Vec<Json> {
-    vec![serde_json::to_value(<entity::Concept as Descriptor<AttributeDescriptor>>::descriptor()).expect("an attribute descriptor serializes")]
+    fn of<A: Descriptor<AttributeDescriptor>>() -> Json {
+        serde_json::to_value(A::descriptor()).expect("an attribute descriptor serializes")
+    }
+    vec![of::<entity::Concept>(), of::<pack::Pack>(), of::<pack::Session>()]
 }
 
 pub fn builtin(name: &str) -> Option<Json> {
@@ -142,6 +147,7 @@ mod tests {
             (crate::task::PROMPT, task::Prompt::the().to_string()),
             (crate::task::WHEN, task::When::the().to_string()),
             (crate::task::CWD, task::Cwd::the().to_string()),
+            (crate::task::SKILLS, task::Skills::the().to_string()),
             (crate::task::RUN_TASK, run::Task::the().to_string()),
             (crate::task::RUN_VERSION, run::Version::the().to_string()),
             (crate::task::SOURCE, version::Source::the().to_string()),
@@ -151,6 +157,9 @@ mod tests {
             (crate::webhook::METHOD, http::Method::the().to_string()),
             (crate::webhook::HEADER, http::Header::the().to_string()),
             (crate::webhook::BODY, http::Body::the().to_string()),
+            (crate::pack::NAME, pack::Name::the().to_string()),
+            (crate::pack::PACK, pack::Pack::the().to_string()),
+            (crate::pack::SESSION, pack::Session::the().to_string()),
         ] {
             assert_eq!(constant, the);
         }

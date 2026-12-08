@@ -1,0 +1,10 @@
+{
+  "_concept": "task",
+  "title": "Hello",
+  "runner": "runners/echo.json",
+  "every": "1d",
+  "prompt": "Use the demo-hello skill.",
+  "skills": [
+    "demo-hello"
+  ]
+}

@@ -51,12 +51,17 @@ use crate::vault::{self, Vault};
 
 /// How a host starts this server on the vault at `dir`: the `command` and
 /// `args` of one entry in an MCP config's `mcpServers`.
-pub fn server_entry(exe: &Path, dir: &Path, session: Option<&str>) -> Json {
+/// With `skills`, the server offers only those skills (by name), as to a
+/// task's agent; with none, every skill.
+pub fn server_entry(exe: &Path, dir: &Path, session: Option<&str>, skills: &[String]) -> Json {
     let mut args = vec![json!("--vault"), json!(dir)];
     if let Some(s) = session {
         args.extend([json!("--session"), json!(s)]);
     }
     args.push(json!("serve"));
+    for s in skills {
+        args.extend([json!("--skill"), json!(s)]);
+    }
     json!({ "command": exe, "args": args })
 }
 
@@ -308,13 +313,27 @@ pub struct Server {
     vault: Arc<Vault>,
     search: Arc<Search>,
     pending: Arc<Mutex<HashMap<String, Pending>>>,
+    /// The only skills offered, by name; empty for every skill.
+    skills: Arc<Vec<String>>,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl Server {
     pub fn new(vault: Vault, search: Search) -> Self {
-        Server { vault: Arc::new(vault), search: Arc::new(search), pending: Default::default(), tool_router: Self::tool_router() }
+        Server {
+            vault: Arc::new(vault),
+            search: Arc::new(search),
+            pending: Default::default(),
+            skills: Default::default(),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Offer only these skills, by name; none means every skill.
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = Arc::new(skills);
+        self
     }
 
     #[tool(description = "The map of the vault. `concepts`: every kind of thing it holds, by name, with what it \
@@ -692,10 +711,17 @@ impl Server {
         }
     }
 
+    /// The skills this server offers.
+    async fn skills(&self) -> Result<Vec<Skill>, McpError> {
+        let all = skill::list(&self.vault).await.map_err(to_mcp)?;
+        Ok(all.into_iter().filter(|s| self.skills.is_empty() || self.skills.contains(&s.name.0)).collect())
+    }
+
     async fn skill(&self, uri: &str) -> Result<Skill, McpError> {
-        skill::find(&self.vault, uri)
-            .await
-            .map_err(to_mcp)?
+        self.skills()
+            .await?
+            .into_iter()
+            .find(|s| s.uri() == uri)
             .ok_or_else(|| McpError::resource_not_found(format!("no skill at {uri}"), None))
     }
 
@@ -705,7 +731,7 @@ impl Server {
         let cache = json!({"resultType": "complete", "ttlMs": 0, "cacheScope": "private"});
         let mut result = match method {
             "skills/list" => {
-                let skills = skill::list(&self.vault).await.map_err(to_mcp)?;
+                let skills = self.skills().await?;
                 json!({"skills": skills.iter().map(Skill::entry).collect::<Vec<_>>()})
             }
             "skills/get" => {
@@ -784,9 +810,9 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let resources: Vec<Resource> = skill::list(&self.vault)
-            .await
-            .map_err(to_mcp)?
+        let resources: Vec<Resource> = self
+            .skills()
+            .await?
             .into_iter()
             .map(|s| {
                 Resource::new(s.uri(), s.name.0.clone())
@@ -876,8 +902,8 @@ impl ServerHandler for Server {
 /// How often a `subscriptions/listen` stream checks the vault.
 const LISTEN_POLL: Duration = Duration::from_secs(1);
 
-pub async fn serve(vault: Vault, search: Search) -> anyhow::Result<()> {
-    let service = Server::new(vault, search).serve(stdio()).await?;
+pub async fn serve(vault: Vault, search: Search, skills: Vec<String>) -> anyhow::Result<()> {
+    let service = Server::new(vault, search).with_skills(skills).serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -969,6 +995,16 @@ mod tests {
         assert_eq!(page(items.clone(), offset(Some("2")).unwrap(), 2), (vec![2, 3], Some("4".into())));
         assert_eq!(page(items.clone(), 4, 2), (vec![4], None));
         assert_eq!(page(items, 9, 2), (vec![], None));
+    }
+
+    #[tokio::test]
+    async fn a_server_for_a_task_offers_only_its_skills() {
+        let (s, _dir) = server_with_task().await;
+        let names = |r: Json| r["skills"].as_array().unwrap().iter().map(|s| s["frontmatter"]["name"].clone()).collect::<Vec<_>>();
+        assert!(names(s.skills_request("skills/list", None).await.unwrap()).len() > 1);
+        let s = s.with_skills(vec!["brief".into()]);
+        assert_eq!(names(s.skills_request("skills/list", None).await.unwrap()), [json!("brief")]);
+        assert!(s.skill("skill://dreams/SKILL.md").await.is_err());
     }
 
     #[tokio::test]

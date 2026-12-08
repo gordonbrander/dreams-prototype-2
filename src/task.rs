@@ -40,6 +40,7 @@ pub const EVERY: &str = "dreams.task/every";
 pub const PROMPT: &str = "dreams.task/prompt";
 pub const WHEN: &str = "dreams.task/when";
 pub const CWD: &str = "dreams.task/cwd";
+pub const SKILLS: &str = "dreams.task/skills";
 pub const RUN_TASK: &str = "dreams.run/task";
 pub const RUN_VERSION: &str = "dreams.run/version";
 pub const RUN_ERROR: &str = "dreams.run/error";
@@ -189,6 +190,7 @@ async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(T
         prompt: v.prompt,
         when: v.when,
         cwd: v.cwd,
+        skills: v.skills,
     };
     task.check()?;
     runner.check()?;
@@ -270,6 +272,8 @@ pub struct Deploy {
     pub when: Option<String>,
     pub prompt: Option<String>,
     pub cwd: Option<String>,
+    /// The skills its agent gets; None for every skill.
+    pub skills: Option<Vec<String>>,
     pub timeout: String,
     /// What is deployed now: dormant, deployed, disabled, or changed (another version is deployed).
     pub now: String,
@@ -310,6 +314,9 @@ impl Deploy {
             }
         }
         let _ = writeln!(text, "  cwd:     {}", self.cwd.as_deref().unwrap_or("workspace (default)"));
+        if self.webhook.is_none() {
+            let _ = writeln!(text, "  skills:  {}", self.skills.as_ref().map_or("all".into(), |s| s.join(", ")));
+        }
         let _ = writeln!(text, "  timeout: {}", self.timeout);
         if let Some(prompt) = &self.prompt {
             text.push_str("  prompt:\n");
@@ -356,6 +363,7 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
             notation::parse(&Json::String(when.0.clone()))?;
         }
         let now = if changed(current.as_ref(), Some(&version)) { "changed" } else { status(current.as_ref()) };
+        let skills = task.skills()?;
         out.push(Deploy {
             path: task.path.0,
             entity: entity.to_string(),
@@ -375,6 +383,7 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
                 Executor::Command(_) => None,
             },
             timeout: runner.timeout().to_string(),
+            skills,
             runner: runner.path().to_string(),
             every: task.every.0,
             when: task.when.map(|w| w.0),
@@ -747,7 +756,8 @@ async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option
 /// Run a runner's command: its last message, why it failed, and its exit code.
 async fn run_command(vault: &Vault, eval: &Evaluation, task: &Task, r: &Runner, run: &str) -> Result<(String, Vec<String>, Option<i32>)> {
     let context = task.this.to_string();
-    let ctx = Context::new(&vault.dir, &task.path.0, run, &context)?;
+    let ctx = Context::new(&vault.dir, &task.path.0, run, &context, task.skills()?)?;
+    ctx.write_skills(&crate::skill::list(vault).await?)?;
     let cwd = runner::work_dir(&vault.dir, task.cwd.as_ref().map(|c| c.0.as_str()));
     let (outcome, timeout) = match std::fs::create_dir_all(&cwd) {
         Err(e) => (Outcome::failed(format!("creating {}: {e}", cwd.display())), Duration::ZERO),

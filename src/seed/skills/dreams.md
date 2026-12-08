@@ -58,6 +58,7 @@ A task wakes an agent on a schedule, with a prompt, or sends a webhook (see "Sen
    - `when` (optional): a query, as a JSON object (see the dialog skill). The task fires only when the query's rows changed since the last run, at most once each interval. The agent gets the changed rows after the prompt. Put `updated` in the query's `find` to fire when a matching note is edited. The task's own writes do not wake it.
    - `cwd` (optional): the folder the agent runs in. A relative path is relative to the vault's folder. The default is `workspace`. Do not set it to the home folder unless the user asks.
    - `title`: a short name for the user.
+   - `skills` (optional): a list of skill names, for example `["brief", "daily-note"]`. The agent gets only those skills. Leave it out to give the agent every skill.
 4. Write the prompt so that it is complete without this conversation. The agent that runs it does not know what you and the user said. Tell it the goal, the notes to read, the notes to write, and when to stop. Name the skills it must use, for example "Use the daily-note skill."
 5. Call `deploy_task` with the task path. The user sees the task, the runner command, the folder, the query, and the prompt, and confirms. Tell the user what they will see before you call it.
    - If the user does not confirm, nothing runs. Ask what to change.
@@ -89,6 +90,10 @@ Bodies for common services:
 - Telegram: `url` `https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage` and `body` `{"chat_id": "<id>", "text": "{title}"}`.
 
 Then write a task with `runner` set to the webhook's path, `every`, and a `when` query whose `find` names the columns the body uses. Each new row sends one request. `$NAME` values come from an env file that only the user sets: tell the user to add the line `NAME=value` to a file, for example `~/.dreams.env`, and to run `dreams daemon install --env ~/.dreams.env` in a terminal. Then call `deploy_task`: the user sees the request with the names, not the values.
+
+## Packs
+
+A pack is a folder of these notes (runners, skills, prompts, tasks, webhooks, feeds, concepts, rules) that the user installs with `dreams pack install <dir>`. Its notes live under `packs/<name>/`. You cannot install, update or remove a pack. You may read and edit its notes. An edit makes the note the user's: the next update of the pack leaves it as it is. To see the installed packs, call `search` with no `q` and `prefix` set to `packs/`.
 
 ## Write a runner
 

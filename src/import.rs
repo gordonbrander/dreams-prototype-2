@@ -26,18 +26,30 @@ use crate::vault::{self, Vault};
 /// The domain for keys with no better home.
 pub const DEFAULT_DOMAIN: &str = "dreams.json";
 
+/// How a document that names no entity, at a path where none is, gets one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Ids {
+    /// A new random entity: the path is only a name.
+    #[default]
+    Random,
+    /// Derived from (namespace, path), for a namespace that owns its paths,
+    /// such as the seed or a pack: vaults that import apart converge.
+    Namespace(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The domain for unmapped keys of untyped documents.
     pub domain: String,
-    /// Seeding: entity ids derived from paths, so that vaults seeded apart
-    /// converge (SPEC §11).
-    pub derive_ids: bool,
+    pub ids: Ids,
+    /// Prepended to each document's path where it is written. Ids and links
+    /// between the documents use the path as given.
+    pub prefix: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { domain: DEFAULT_DOMAIN.into(), derive_ids: false }
+        Options { domain: DEFAULT_DOMAIN.into(), ids: Ids::Random, prefix: String::new() }
     }
 }
 
@@ -105,8 +117,25 @@ struct Ref {
     file: usize,
 }
 
-/// Import documents. `trusted`: seeding and the CLI may write protected notes.
+/// Import documents. Concept and rule documents are defined first, so the
+/// other documents of the import can use them.
 pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) -> Result<Vec<FileResult>> {
+    let (definitions, notes): (Vec<_>, Vec<_>) =
+        docs.iter().partition(|(path, text)| parse(path, text).is_ok_and(|d| is_definition(&d)));
+    let mut results = Vec::new();
+    for (path, text) in definitions {
+        let mut result = FileResult { path: format!("{}{path}", opts.prefix), entity: None, skipped: vec![], error: None };
+        match define(vault, &parse(path, text)?).await {
+            Ok((e, warnings)) => (result.entity, result.skipped) = (Some(e.to_string()), warnings),
+            Err(e) => result.error = Some(e.to_string()),
+        }
+        results.push(result);
+    }
+    results.extend(import_notes(vault, &notes, opts).await?);
+    Ok(results)
+}
+
+async fn import_notes(vault: &Vault, docs: &[&(String, String)], opts: &Options) -> Result<Vec<FileResult>> {
     let mut results = Vec::new();
     let mut refs = Vec::new();
     // Every document's entity first, so typed documents can name each other.
@@ -117,7 +146,7 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
         }
     }
     for (i, (path, text)) in docs.iter().enumerate() {
-        let mut result = FileResult { path: path.clone(), entity: None, skipped: vec![], error: None };
+        let mut result = FileResult { path: format!("{}{path}", opts.prefix), entity: None, skipped: vec![], error: None };
         match import_one(vault, path, text, opts, &entities, i, &mut refs, &mut result.skipped).await {
             Ok(e) => result.entity = Some(e.to_string()),
             Err(e) => result.error = Some(e.to_string()),
@@ -127,9 +156,8 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
     // Second pass: `dreams:///` links, now that every note has an entity.
     let mut changes = Vec::new();
     for r in refs {
-        let target = r.href.as_str();
         let current = vault.values(&r.of, &r.the).await?;
-        match entity::find(vault, target).await? {
+        match resolve(vault, &entities, opts, &r.href).await? {
             Some(e) if current == [Value::Entity(e.clone())] => {}
             Some(e) => changes.push(vault::assert(&r.of, &r.the, Value::Entity(e), Pick::Last)?),
             None => {
@@ -142,14 +170,61 @@ pub async fn import(vault: &Vault, docs: &[(String, String)], opts: &Options) ->
     Ok(results)
 }
 
-/// The entity a document writes: the one at its path, the one it names,
-/// one derived from its path when seeding, or a new one.
-async fn entity_for(vault: &Vault, path: &str, doc: &Map<String, Json>, opts: &Options) -> Result<Entity> {
-    Ok(match (entity::find(vault, path).await?, doc.get("_entity").and_then(Json::as_str)) {
+/// The entity a link in a document names: a document of this import; else,
+/// under a prefix, the note at the prefixed path or the one its id derives
+/// (one of the import's namespace that wasn't in it, renamed or not); else
+/// the note at the path as written.
+async fn resolve(vault: &Vault, entities: &BTreeMap<String, Entity>, opts: &Options, href: &str) -> Result<Option<Entity>> {
+    let path = href.strip_prefix("dreams:///").unwrap_or(href);
+    if let Some(e) = entities.get(path) {
+        return Ok(Some(e.clone()));
+    }
+    if !opts.prefix.is_empty() {
+        if let Some(e) = entity::find(vault, &format!("{}{path}", opts.prefix)).await? {
+            return Ok(Some(e));
+        }
+        if let Ids::Namespace(ns) = &opts.ids {
+            let e = Entity::of(&(ns.as_str(), path));
+            if !entity::load(vault, &e).await?.facts.is_empty() {
+                return Ok(Some(e));
+            }
+        }
+    }
+    entity::find(vault, href).await
+}
+
+/// Whether a document defines a concept or a rule, rather than a note.
+pub fn is_definition(doc: &Map<String, Json>) -> bool {
+    matches!(doc.get("_concept").and_then(Json::as_str), Some("concept" | "rule"))
+}
+
+/// A concept or rule document defines it (SPEC §5.2, §5.4): it has no path,
+/// and its entity is the hash of its shape.
+async fn define(vault: &Vault, doc: &Map<String, Json>) -> Result<(Entity, Vec<String>)> {
+    let mut def = doc.clone();
+    let kind = def.remove("_concept");
+    def.remove("_entity");
+    if kind == Some(json!("rule")) {
+        let id = crate::notation::define_rule(vault, &Json::Object(def)).await?;
+        return Ok((value::entity(&id)?, vec![]));
+    }
+    let name = match def.remove("name") {
+        Some(Json::String(n)) => n,
+        _ => return Err(Error::invalid("a concept document needs a `name`")),
+    };
+    concept::define(vault, &name, &Json::Object(def)).await
+}
+
+/// The entity a document at `path` writes: the one at its path where it is
+/// written, the one it names, or a new one.
+pub async fn entity_for(vault: &Vault, path: &str, doc: &Map<String, Json>, opts: &Options) -> Result<Entity> {
+    Ok(match (entity::find(vault, &format!("{}{path}", opts.prefix)).await?, doc.get("_entity").and_then(Json::as_str)) {
         (Some(e), _) => e,
         (None, Some(e)) => value::entity(e)?,
-        (None, None) if opts.derive_ids => Entity::of(&("dreams", path)),
-        (None, None) => Entity::new().map_err(Error::dialog)?,
+        (None, None) => match &opts.ids {
+            Ids::Random => Entity::new().map_err(Error::dialog)?,
+            Ids::Namespace(ns) => Entity::of(&(ns.as_str(), path)),
+        },
     })
 }
 
@@ -169,8 +244,9 @@ async fn import_one(
         Some(e) => e.clone(),
         None => entity_for(vault, path, &doc, opts).await?,
     };
+    let path = &format!("{}{path}", opts.prefix);
     if let Some(name) = doc.get("_concept").and_then(Json::as_str) {
-        return import_typed(vault, path, &entity, name, &doc, entities).await;
+        return import_typed(vault, path, &entity, name, &doc, entities, opts).await;
     }
     let mut raw: BTreeMap<String, Json> = BTreeMap::new();
     let mut children = Vec::new();
@@ -226,15 +302,19 @@ async fn import_typed(
     name: &str,
     doc: &Map<String, Json>,
     entities: &BTreeMap<String, Entity>,
+    opts: &Options,
 ) -> Result<Entity> {
     let concept = concept::get(vault, name).await?;
-    // An entity field names a note by path (or dreams:///path): one in this import, or one already stored.
-    let link = |v: &Json| match v.as_str() {
-        Some(s) if !s.starts_with("did:") => {
-            let p = s.strip_prefix("dreams:///").unwrap_or(s);
-            entities.get(p).map_or(json!(p), |e| json!(e.to_string()))
-        }
-        _ => v.clone(),
+    // An entity field names a note by path (or dreams:///path), found by
+    // `resolve`; one it can't find is left as a path, for the write to report.
+    let link = async |v: &Json| -> Result<Json> {
+        Ok(match v.as_str() {
+            Some(s) if !s.starts_with("did:") => match resolve(vault, entities, opts, s).await? {
+                Some(e) => json!(e.to_string()),
+                None => json!(s.strip_prefix("dreams:///").unwrap_or(s)),
+            },
+            _ => v.clone(),
+        })
     };
     let mut put = concept::Put { path: Some(path.into()), entity: Some(entity.to_string()), ..Default::default() };
     for (key, attribute) in concept["with"].as_object().into_iter().flatten() {
@@ -250,8 +330,14 @@ async fn import_typed(
         };
         let linked = value::kind(attribute["as"].as_str().unwrap_or_default()) == "entity:";
         let v = match v {
-            Json::Array(items) if linked => Json::Array(items.iter().map(link).collect()),
-            v if linked => link(v),
+            Json::Array(items) if linked => {
+                let mut out = Vec::new();
+                for item in items {
+                    out.push(link(item).await?);
+                }
+                Json::Array(out)
+            }
+            v if linked => link(v).await?,
             v => v.clone(),
         };
         put.fields.insert(key.clone(), v);

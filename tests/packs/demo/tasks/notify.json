@@ -1,0 +1,6 @@
+{
+  "_concept": "task",
+  "title": "Notify",
+  "runner": "webhooks/alert.json",
+  "every": "1h"
+}
