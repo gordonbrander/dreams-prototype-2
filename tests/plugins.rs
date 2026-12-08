@@ -1,7 +1,7 @@
 //! Plugins: sandboxed Luau against a real vault.
 
 use dreams::import::{self, Options};
-use dreams::plugin::{self, Caller, Outcome};
+use dreams::plugin::{self, Caller, Outcome, Policy};
 use dreams::vault::Vault;
 use serde_json::{Value as Json, json};
 
@@ -456,4 +456,352 @@ async fn a_nested_plugin_yaml_fails_the_check() {
     let p = plugin::find(&v, "plugins/outer").await.unwrap();
     let e = plugin::check(&v, &p).await.unwrap_err().to_string();
     assert!(e.contains("plugins/outer/inner/plugin.yaml is a plugin inside the plugin"), "{e}");
+}
+
+// ---- network ------------------------------------------------------------------
+
+/// A local HTTP server that records each request's head (lowercased) and
+/// body. `/redirect` answers 302 to `/target`; `/big` sends 2 KiB.
+struct Server {
+    url: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl Server {
+    fn start() -> Server {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = Server { url, seen: Default::default() };
+        let seen = server.seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut len) = (Vec::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end().to_string();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    head.push(line);
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let first = head[0].clone();
+                seen.lock().unwrap().push((head.join("\n").to_ascii_lowercase(), String::from_utf8(body).unwrap()));
+                let reply = if first.contains(" /redirect ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if first.contains(" /big ") {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n{}", "x".repeat(2048))
+                } else {
+                    "HTTP/1.1 200 OK\r\nX-Thing: yes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        server
+    }
+
+    fn heads(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|(h, _)| h.clone()).collect()
+    }
+}
+
+/// Tests talk to a local server over plain HTTP.
+fn local() -> Policy {
+    Policy { https_only: false, allow_private: true }
+}
+
+/// Deploy `main` with `manifest`, then invoke it with `input`, `env` and `policy`.
+async fn net(v: &Vault, manifest: &str, main: &str, input: Json, env: &[(&str, &str)], policy: Policy) -> Outcome {
+    plugin(v, "net", manifest, &[("main.lua", main)]).await;
+    plugin::apply(v, &plugin::plan(v, "plugins/net", None).await.unwrap()).await.unwrap();
+    let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let opts = plugin::Options { env, policy, ..Default::default() };
+    plugin::invoke(v, "plugins/net", "main", input, Caller::Cli, opts).await.unwrap()
+}
+
+const FETCH: &str = "local http = require('@dreams/http')\nreturn { main = function(i) local r = http.fetch(i) return { status = r.status, ok = r.ok, body = r.body, thing = r.headers['x-thing'] } end }";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_to_unlisted_hosts_are_violations_even_inside_pcall() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i)\n  local ok = pcall(http.fetch, { url = 'http://example.com/' })\n  return { caught = not ok, after = pcall(http.fetch, { url = i.url }) }\nend }";
+    let o = net(&v, "hosts: ['127.0.0.1']\n", main, json!({"url": format!("{}/x", server.url)}), &[], local()).await;
+    assert_eq!(error(&o), "main.lua:3: example.com is not in the plugin's hosts");
+    assert!(o.violated && o.output.is_none(), "the result is discarded: {o:?}");
+    assert!(server.heads().is_empty(), "every later call is refused too");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_reaches_only_its_bound_host_and_is_redacted_from_logs_and_output() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let manifest = "hosts: ['127.0.0.1', 'localhost']\nsecrets: {TOKEN: '127.0.0.1'}\n";
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i)\n  local r = http.fetch({ url = i.url .. '?k=$TOKEN', headers = { Authorization = 'Bearer ${TOKEN}' } })\n  print('sent', i.url .. '?k=s3cret')\n  return { status = r.status, echo = 's3cret' }\nend }";
+    let o = net(&v, manifest, main, json!({"url": format!("{}/x", server.url)}), &[("TOKEN", "s3cret")], local()).await;
+    assert_eq!(o.error, None, "{o:?}");
+    let head = &server.heads()[0];
+    assert!(head.contains("/x?k=s3cret") && head.contains("authorization: bearer s3cret"), "{head}");
+    assert_eq!(o.output, Some(json!({"status": 200, "echo": "$TOKEN"})));
+    assert!(o.logs[0].ends_with("?k=$TOKEN") && o.requests[0].contains("?k=$TOKEN"), "{o:?}");
+    assert!(!format!("{o:?}").contains("s3cret"));
+
+    let port = server.url.rsplit(':').next().unwrap();
+    let other = format!("http://localhost:{port}/x");
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i) return http.fetch({ url = i.url .. '?k=$TOKEN' }) end }";
+    plugin(&v, "net", manifest, &[("main.lua", main)]).await;
+    deploy(&v, "net").await;
+    let opts = plugin::Options { env: vec![("TOKEN".into(), "s3cret".into())], policy: local(), ..Default::default() };
+    let o = plugin::invoke(&v, "plugins/net", "main", json!({"url": other}), Caller::Cli, opts).await.unwrap();
+    assert!(error(&o).contains("$TOKEN is bound to 127.0.0.1, not to localhost") && o.violated, "{o:?}");
+    assert_eq!(server.heads().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undeclared_secrets_and_the_process_environment_are_not_reachable() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    assert!(std::env::var("PATH").is_ok(), "the process has a PATH");
+    let manifest = "hosts: ['127.0.0.1']\nsecrets: {PATH: '127.0.0.1'}\n";
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i) return { ok = pcall(http.fetch, { url = i.url .. '?p=$PATH' }), err = select(2, pcall(http.fetch, { url = i.url .. '?p=$PATH' })) } end }";
+    let o = net(&v, manifest, main, json!({"url": server.url}), &[], local()).await;
+    assert!(!o.violated, "a declared secret missing from the env file is an error, not a violation");
+    assert!(o.output.as_ref().unwrap()["err"].as_str().unwrap().contains("$PATH is not set in the env file"), "{o:?}");
+
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i) return http.fetch({ url = i.url .. '?h=$HOME' }) end }";
+    let o = net(&v, manifest, main, json!({"url": server.url}), &[], local()).await;
+    assert!(error(&o).contains("$HOME is not declared in secrets") && o.violated, "{o:?}");
+    assert!(server.heads().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_not_followed() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i) local r = http.fetch({ url = i.url }) return { status = r.status, location = r.headers.location } end }";
+    let o =
+        net(&v, "hosts: ['127.0.0.1']\n", main, json!({"url": format!("{}/redirect", server.url)}), &[], local()).await;
+    assert_eq!(o.output, Some(json!({"status": 302, "location": "/target"})), "{o:?}");
+    assert_eq!(server.heads().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_addresses_are_refused_by_default() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let input = json!({"url": format!("{}/x", server.url)});
+    let o = net(&v, "hosts: ['127.0.0.1']\n", FETCH, input.clone(), &[], Policy::default()).await;
+    assert!(error(&o).ends_with("only https is allowed") && o.violated, "{o:?}");
+    let plain = Policy { https_only: false, ..Policy::default() };
+    let o = net(&v, "hosts: ['127.0.0.1']\n", FETCH, input.clone(), &[], plain).await;
+    assert!(error(&o).contains("127.0.0.1 resolves to a private or local address") && o.violated, "{o:?}");
+    assert!(server.heads().is_empty(), "nothing was sent");
+    let o = net(&v, "hosts: ['127.0.0.1']\n", FETCH, input, &[], local()).await;
+    assert_eq!(o.output, Some(json!({"status": 200, "ok": true, "body": "ok", "thing": "yes"})), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_limit_and_response_limit_are_enforced() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let main = "local http = require('@dreams/http')\nreturn { main = function(i) for n = 1, 3 do http.fetch({ url = i.url }) end return {} end }";
+    let o = net(
+        &v,
+        "hosts: ['127.0.0.1']\nlimits: {requests: 2}\n",
+        main,
+        json!({"url": format!("{}/x", server.url)}),
+        &[],
+        local(),
+    )
+    .await;
+    assert!(error(&o).contains("more than 2 requests") && o.violated, "{o:?}");
+    assert_eq!(server.heads().len(), 2);
+    let o = net(
+        &v,
+        "hosts: ['127.0.0.1']\nlimits: {response: 1KiB}\n",
+        FETCH,
+        json!({"url": format!("{}/big", server.url)}),
+        &[],
+        local(),
+    )
+    .await;
+    assert!(error(&o).contains("the response is over 1024 bytes") && o.violated, "{o:?}");
+}
+
+// ---- tasks ----------------------------------------------------------------------
+
+const DANGLING: &str = r#"{"find": ["note", "missing"], "when": [
+  {"assert": {"with": {"is": {"the": "dreams.note/dangling", "as": "text:", "pick": "all:"}}},
+   "where": {"this": {"?": {"name": "note"}}, "is": {"?": {"name": "missing"}}}}]}"#;
+
+async fn put(v: &Vault, concept: &str, path: &str, fields: Json) {
+    let input = dreams::concept::Put {
+        path: Some(path.into()),
+        fields: fields.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    dreams::concept::put(v, concept, input, true).await.unwrap();
+}
+
+/// A task at tasks/<name>.json that invokes the plugin `plugin` with `input`, deployed.
+async fn plugin_task(v: &Vault, name: &str, plugin: &str, when: Option<&str>, input: Json) {
+    let mut f = json!({"runner": format!("plugins/{plugin}/plugin.yaml"), "every": "1h", "input": input});
+    if let Some(w) = when {
+        f["when"] = json!(w);
+    }
+    put(v, "task", &format!("tasks/{name}.json"), f).await;
+    let plan = dreams::task::plan(v, Some(&format!("tasks/{name}.json"))).await.unwrap();
+    assert!(
+        plan[0].describe().contains("---- main.lua"),
+        "a task's deploy shows its plugin's code: {}",
+        plan[0].describe()
+    );
+    dreams::task::apply(v, &plan).await.unwrap();
+}
+
+/// Fire `tasks/<name>.json` now: its newest receipt's content and error.
+async fn fire(v: &Vault, name: &str) -> (String, Option<String>) {
+    let path = format!("tasks/{name}.json");
+    dreams::task::request_run(v, &path).await.unwrap();
+    let report = dreams::task::tick(v).await.unwrap();
+    assert_eq!(report.fired.len(), 1, "{report:?}");
+    let run = dreams::task::runs(v, &path).await.unwrap().remove(0);
+    (run.text(dreams::note::CONTENT).unwrap().to_string(), run.text(dreams::task::RUN_ERROR).map(str::to_string))
+}
+
+async fn link(v: &Vault, path: &str, target: &str) {
+    put(v, "note", path, json!({"content": format!("[[{target}]]")})).await;
+}
+
+/// Fails for a row whose `missing` holds "bad".
+const PICKY: &str = "return { main = function(i)\n  if string.find(i.missing, 'bad') then error('refused ' .. i.missing) end\n  return { done = i.missing }\nend }";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_invokes_its_plugin_once_per_new_row_with_the_filled_input() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    plugin(
+        &v,
+        "echo",
+        "",
+        &[("main.lua", "return { main = function(i, ctx) return { got = i, caller = ctx.caller } end }")],
+    )
+    .await;
+    plugin_task(&v, "t", "echo", Some(DANGLING), json!({"target": "{missing}", "from": "{task}"})).await;
+    link(&v, "notes/a.md", "a-missing.md").await;
+    link(&v, "notes/b.md", "b-missing.md").await;
+    let (content, error) = fire(&v, "t").await;
+    assert_eq!(error, None, "{content}");
+    assert_eq!(content.matches("→ main").count(), 2, "{content}");
+    assert!(content.contains(r#"→ main {"from":"tasks/t.json","target":"a-missing.md"}"#), "{content}");
+    assert!(
+        content.contains(r#"← {"caller":"task","got":{"from":"tasks/t.json","target":"b-missing.md"}}"#),
+        "{content}"
+    );
+    let (content, _) = fire(&v, "t").await;
+    assert_eq!(content, "Nothing to invoke.\n", "rows already seen are not sent again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_row_is_retried_alone_and_delivered_rows_are_not_resent() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    plugin(&v, "picky", "", &[("main.lua", PICKY)]).await;
+    plugin_task(&v, "t", "picky", Some(DANGLING), json!({"missing": "{missing}"})).await;
+    link(&v, "notes/a.md", "a-good.md").await;
+    link(&v, "notes/b.md", "b-bad.md").await;
+    link(&v, "notes/c.md", "c-good.md").await;
+    let (content, error) = fire(&v, "t").await;
+    assert_eq!(content.matches("→ main").count(), 3, "a failed row doesn't stop the rest: {content}");
+    assert!(error.as_deref().unwrap().starts_with("row 1: main.lua:2: refused b-bad.md"), "{error:?}");
+    let (content, _) = fire(&v, "t").await;
+    assert_eq!(content.matches("→ main").count(), 1, "{content}");
+    assert!(content.contains("b-bad.md") && !content.contains("good"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dead_letter_lists_only_undelivered_rows() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    plugin(&v, "picky", "", &[("main.lua", PICKY)]).await;
+    plugin_task(&v, "t", "picky", Some(DANGLING), json!({"missing": "{missing}"})).await;
+    link(&v, "notes/b.md", "b-bad.md").await;
+    fire(&v, "t").await;
+    fire(&v, "t").await;
+    link(&v, "notes/c.md", "c-good.md").await;
+    let (content, error) = fire(&v, "t").await;
+    assert!(error.is_some());
+    let letter = content.split("Not delivered").nth(1).unwrap_or_else(|| panic!("a dead letter: {content}"));
+    assert!(letter.contains("b-bad.md") && !letter.contains("c-good.md"), "{letter}");
+    let (content, _) = fire(&v, "t").await;
+    assert_eq!(content, "Nothing to invoke.\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_invocation_s_error_and_logs_reach_the_receipt() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    plugin(
+        &v,
+        "oops",
+        "",
+        &[
+            ("main.lua", "local x = require('lib/x')\nreturn { main = function(i) return x.go() end }"),
+            ("lib/x.lua", "return { go = function()\n  print('about to fail')\n  error('boom')\nend }"),
+        ],
+    )
+    .await;
+    plugin_task(&v, "t", "oops", None, json!({"a": 1})).await;
+    let (content, error) = fire(&v, "t").await;
+    assert_eq!(error.as_deref(), Some("lib/x.lua:3: boom"));
+    assert!(content.contains("→ main {\"a\":1}\n  lib/x.lua:2: about to fail\n✗ lib/x.lua:3: boom"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_keeps_firing_tasks_after_a_plugin_hits_its_budget() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    plugin(
+        &v,
+        "spin",
+        "limits: {timeout: 1s}\n",
+        &[("main.lua", "return { main = function() while true do end end }")],
+    )
+    .await;
+    plugin(
+        &v,
+        "hog",
+        "limits: {memory: 2MiB}\n",
+        &[(
+            "main.lua",
+            "return { main = function() local t = {} while true do t[#t + 1] = string.rep('x', 1000) .. #t end end }",
+        )],
+    )
+    .await;
+    plugin(&v, "fine", "", &[("main.lua", "return { main = function() return { fine = true } end }")]).await;
+    for name in ["spin", "hog", "fine"] {
+        plugin_task(&v, name, name, None, json!({})).await;
+        dreams::task::request_run(&v, &format!("tasks/{name}.json")).await.unwrap();
+    }
+    let report = dreams::task::tick_with(&v, &mut dreams::task::Watches::default(), None).await.unwrap();
+    assert_eq!(report.fired.len(), 3, "{report:?}");
+    let error = |t: &str| report.fired.iter().find(|f| f.task == format!("tasks/{t}.json")).unwrap().error.clone();
+    assert_eq!(error("spin").as_deref(), Some("timed out after 1s"));
+    assert_eq!(error("hog").as_deref(), Some("used more than 2MiB of memory"));
+    assert_eq!(error("fine"), None);
 }

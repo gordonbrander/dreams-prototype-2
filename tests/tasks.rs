@@ -200,6 +200,8 @@ struct Server {
     url: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    /// A body holding this text is answered 500.
+    fail_on: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Server {
@@ -207,8 +209,8 @@ impl Server {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/hook", listener.local_addr().unwrap());
-        let server = Server { url, seen: Default::default(), status: std::sync::Arc::new(200.into()) };
-        let (seen, status) = (server.seen.clone(), server.status.clone());
+        let server = Server { url, seen: Default::default(), status: std::sync::Arc::new(200.into()), fail_on: Default::default() };
+        let (seen, status, fail_on) = (server.seen.clone(), server.status.clone(), server.fail_on.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -228,8 +230,10 @@ impl Server {
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
-                seen.lock().unwrap().push((head.join("\n").to_ascii_lowercase(), String::from_utf8(body).unwrap()));
-                let code = status.load(std::sync::atomic::Ordering::SeqCst);
+                let body = String::from_utf8(body).unwrap();
+                let failing = fail_on.lock().unwrap().as_ref().is_some_and(|f| body.contains(f.as_str()));
+                seen.lock().unwrap().push((head.join("\n").to_ascii_lowercase(), body));
+                let code = if failing { 500 } else { status.load(std::sync::atomic::Ordering::SeqCst) };
                 let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
             }
         });
@@ -320,4 +324,27 @@ async fn a_failed_agent_run_keeps_its_rows() {
         assert!(run.text(dreams::note::CONTENT).unwrap().contains("a-missing.md"), "the row is sent again");
         assert_eq!(task::state(&v, &e).await.unwrap().unwrap().failures, failures);
     }
+}
+
+#[tokio::test]
+async fn a_webhook_does_not_resend_rows_it_delivered_before_a_failure() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    *server.fail_on.lock().unwrap() = Some("bad".into());
+    put(&v, "webhook", "webhooks/h.json", &[("url", json!(server.url)), ("body", json!({"text": "{missing}"}))]).await;
+    put(&v, "task", "tasks/t.json", &[("runner", json!("webhooks/h.json")), ("every", json!("1h")), ("when", json!(DANGLING))]).await;
+    task::apply(&v, &task::plan(&v, Some("tasks/t.json")).await.unwrap()).await.unwrap();
+    // Rows go in order: a-good.md, then b-bad.md, which fails.
+    note(&v, "notes/a.md", "[[a-good.md]]").await;
+    note(&v, "notes/b.md", "[[b-bad.md]]").await;
+    let texts = || server.bodies().iter().map(|b| b["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    task::request_run(&v, "tasks/t.json").await.unwrap();
+    assert!(task::tick(&v).await.unwrap().fired[0].error.is_some());
+    assert_eq!(texts(), ["a-good.md", "b-bad.md"]);
+
+    *server.fail_on.lock().unwrap() = None;
+    task::request_run(&v, "tasks/t.json").await.unwrap();
+    assert!(task::tick(&v).await.unwrap().fired[0].error.is_none());
+    assert_eq!(texts(), ["a-good.md", "b-bad.md", "b-bad.md"], "only the row that failed is sent again");
 }

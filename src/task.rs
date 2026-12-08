@@ -29,6 +29,7 @@ use crate::notation::{self, MAX_LIMIT};
 use crate::concept::{self, Put};
 use crate::entity::{self, Facts};
 use crate::note;
+use crate::plugin;
 use crate::runner::{self, Context, Outcome, Runner};
 use crate::webhook::{self, Webhook};
 use crate::text::truncate_bytes;
@@ -62,26 +63,47 @@ pub async fn entities(vault: &Vault) -> Result<Vec<Entity>> {
     Ok(vault.members(Query::<Task>::default()).await?.into_iter().map(|t| t.this).collect())
 }
 
-/// What a task's `runner` links: a command that runs an agent, or a webhook.
+/// What a task's `runner` links: a command that runs an agent, a webhook,
+/// or a plugin.
 #[derive(Debug, Clone)]
 pub enum Executor {
     Command(Runner),
     Webhook(Webhook),
+    Plugin(Box<PluginRun>),
+}
+
+/// A plugin a task runs: the manifest's place, and the code that runs,
+/// checked, with the version it makes.
+#[derive(Debug, Clone)]
+pub struct PluginRun {
+    pub path: String,
+    pub folder: String,
+    pub code: plugin::Code,
+    pub version: concepts::PluginVersion,
 }
 
 impl Executor {
-    /// The runner or webhook `entity`, when it is one.
+    /// The runner, webhook or plugin `entity`, when it is one. A plugin
+    /// that fails its checks is an error.
     pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Executor>> {
         if let Some(r) = runner::of(vault, entity).await? {
             return Ok(Some(Executor::Command(r)));
         }
-        Ok(webhook::of(vault, entity).await?.map(Executor::Webhook))
+        if let Some(h) = webhook::of(vault, entity).await? {
+            return Ok(Some(Executor::Webhook(h)));
+        }
+        let Some(p) = plugin::of(vault, entity).await? else { return Ok(None) };
+        let modules = plugin::check(vault, &p).await?;
+        let version = plugin::version(&p, &modules);
+        let code = plugin::Code { manifest: p.manifest.clone(), modules };
+        Ok(Some(Executor::Plugin(Box::new(PluginRun { path: p.path().to_string(), folder: p.folder, code, version }))))
     }
 
     pub fn path(&self) -> &str {
         match self {
             Executor::Command(r) => &r.path.0,
             Executor::Webhook(h) => &h.path.0,
+            Executor::Plugin(p) => &p.path,
         }
     }
 
@@ -89,6 +111,7 @@ impl Executor {
         match self {
             Executor::Command(r) => r.timeout(),
             Executor::Webhook(h) => h.timeout(),
+            Executor::Plugin(p) => &p.code.manifest.limits.timeout_text,
         }
     }
 
@@ -96,6 +119,7 @@ impl Executor {
         match self {
             Executor::Command(r) => r.timeout_secs(),
             Executor::Webhook(h) => h.timeout_secs(),
+            Executor::Plugin(p) => Ok(p.code.manifest.limits.timeout),
         }
     }
 
@@ -103,6 +127,7 @@ impl Executor {
         match self {
             Executor::Command(r) => r.check(),
             Executor::Webhook(h) => h.check(),
+            Executor::Plugin(_) => Ok(()),
         }
     }
 }
@@ -120,9 +145,10 @@ pub async fn load(vault: &Vault, entity: &Entity) -> Result<Loaded> {
     let task = vault.members(Query::<Task> { this: entity.clone().into(), ..Default::default() }).await?;
     let task = task.into_iter().next().ok_or_else(|| Error::not_found(entity.to_string()))?;
     task.check()?;
-    let runner = match Executor::of(vault, &task.runner.0).await? {
-        Some(r) => r.check().map(|()| r).map_err(|e| e.to_string()),
-        None => Err(format!("the runner of {} does not exist, or is not a runner or a webhook", task.path.0)),
+    let runner = match Executor::of(vault, &task.runner.0).await {
+        Ok(Some(r)) => r.check().map(|()| r).map_err(|e| e.to_string()),
+        Ok(None) => Err(format!("the runner of {} does not exist, or is not a runner, a webhook or a plugin", task.path.0)),
+        Err(e) => Err(e.to_string()),
     };
     let version = runner.as_ref().ok().map(|r| make_version(&task, r));
     Ok(Loaded { task, runner, version })
@@ -148,6 +174,11 @@ fn make_version(task: &Task, runner: &Executor) -> (Entity, Vec<Instruction>) {
             let v = concepts::WebhookVersion::of(h);
             let id = v.this.clone();
             Statement::assert(v, &mut changes);
+            id
+        }
+        Executor::Plugin(p) => {
+            let id = p.version.this.clone();
+            Statement::assert(p.version.clone(), &mut changes);
             id
         }
     };
@@ -178,9 +209,21 @@ async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(T
         }
         None => {
             let h = vault.members(Query::<concepts::WebhookVersion> { this: this(), ..Default::default() }).await?;
-            let h = h.into_iter().find(concepts::WebhookVersion::intact).ok_or_else(altered)?;
-            let source = webhook::of(vault, &h.source.0).await?.ok_or_else(|| Error::invalid("its webhook was deleted"))?;
-            Executor::Webhook(Webhook { url: h.url, method: h.method, header: h.header, body: h.body, timeout: h.timeout, ..source })
+            match h.into_iter().find(concepts::WebhookVersion::intact) {
+                Some(h) => {
+                    let source = webhook::of(vault, &h.source.0).await?.ok_or_else(|| Error::invalid("its webhook was deleted"))?;
+                    Executor::Webhook(Webhook { url: h.url, method: h.method, header: h.header, body: h.body, timeout: h.timeout, ..source })
+                }
+                None => {
+                    let version = plugin::load_version(vault, &v.runner.0).await.map_err(|_| altered())?;
+                    // The live task's runner is the plugin's manifest: its folder is where the plugin lives now.
+                    let path = vault.values(&live.runner.0, note::PATH).await?.first().and_then(value::text).map(str::to_string);
+                    let (path, folder) = path
+                        .and_then(|p| plugin::folder_of(&p).map(|f| (p, f)))
+                        .ok_or_else(|| Error::invalid("its plugin was deleted"))?;
+                    Executor::Plugin(Box::new(PluginRun { path, folder, code: plugin::Code::of(&version)?, version }))
+                }
+            }
         }
     };
     let task = Task {
@@ -272,6 +315,9 @@ pub struct Deploy {
     /// A webhook's request, as written: `$VARS` unexpanded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook: Option<Request>,
+    /// A plugin's entry, input, grants and code, as a person confirms them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     pub every: String,
     pub when: Option<String>,
     pub prompt: Option<String>,
@@ -304,6 +350,11 @@ impl Deploy {
         }
         let _ = writeln!(text, "  runner:  {}", self.runner);
         match &self.webhook {
+            _ if self.plugin.is_some() => {
+                for line in self.plugin.iter().flat_map(|p| p.lines()) {
+                    let _ = writeln!(text, "  | {line}");
+                }
+            }
             Some(w) => {
                 let _ = writeln!(text, "  request: {} {}", w.method, w.url);
                 if let Some(h) = &w.header {
@@ -318,7 +369,7 @@ impl Deploy {
             }
         }
         let _ = writeln!(text, "  cwd:     {}", self.cwd.as_deref().unwrap_or("workspace (default)"));
-        if self.webhook.is_none() {
+        if self.webhook.is_none() && self.plugin.is_none() {
             let _ = writeln!(text, "  skills:  {}", self.skills.as_ref().map_or("all".into(), |s| s.join(", ")));
         }
         let _ = writeln!(text, "  timeout: {}", self.timeout);
@@ -368,6 +419,17 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
         }
         let now = if changed(current.as_ref(), Some(&version)) { "changed" } else { status(current.as_ref()) };
         let skills = task.skills()?;
+        let plugin = match &runner {
+            Executor::Plugin(p) => {
+                let mut t = format!("entry:    {}\n", task.entry());
+                if let Some(i) = &task.input {
+                    let _ = writeln!(t, "input:    {}", i.0);
+                }
+                t.push_str(&plugin::describe_code(&p.path, "frozen with this task", &p.code, &[], &[], None));
+                Some(t)
+            }
+            _ => None,
+        };
         out.push(Deploy {
             path: task.path.0,
             entity: entity.to_string(),
@@ -375,8 +437,9 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
             version,
             command: match &runner {
                 Executor::Command(r) => r.argv()?,
-                Executor::Webhook(_) => Vec::new(),
+                Executor::Webhook(_) | Executor::Plugin(_) => Vec::new(),
             },
+            plugin,
             webhook: match &runner {
                 Executor::Webhook(h) => Some(Request {
                     method: h.method().to_string(),
@@ -384,7 +447,7 @@ pub async fn plan(vault: &Vault, href: Option<&str>) -> Result<Vec<Deploy>> {
                     header: h.header.as_ref().map(|x| x.0.clone()),
                     body: h.body.as_ref().map(|x| x.0.clone()),
                 }),
-                Executor::Command(_) => None,
+                Executor::Command(_) | Executor::Plugin(_) => None,
             },
             timeout: runner.timeout().to_string(),
             skills,
@@ -698,7 +761,12 @@ pub struct Fired {
 /// it anyway. A task with no state gets a disabled one, so a manual run of
 /// a dormant task does not start its schedule.
 async fn claim(vault: &Vault, eval: &Evaluation, task: &Task, now: u64, force: bool) -> Result<Option<Pending>> {
-    let lease = eval.runner.as_ref().map_or(Ok(0), Executor::timeout_secs)? * 1000 + 60_000;
+    // A webhook or plugin runs once per new row: the lease covers each.
+    let times = match &eval.runner {
+        Some(Executor::Webhook(_) | Executor::Plugin(_)) => eval.added.len().max(1) as u64,
+        _ => 1,
+    };
+    let lease = eval.runner.as_ref().map_or(Ok(0), Executor::timeout_secs)? * times * 1000 + 60_000;
     for _ in 0..CLAIM_TRIES {
         let current = state(vault, &task.this).await?;
         let mut s = current.clone().unwrap_or(State { enabled_at: now, ..Default::default() });
@@ -739,12 +807,19 @@ enum Ended {
 
 /// Record a finished run in the local repository, and release the lease.
 /// A run that worked or gave up makes its rows the ones seen; one that
-/// failed leaves them, so the next run is sent them again.
-async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option<String>, ended: Ended) -> Result<()> {
+/// failed leaves them, so the next run is sent them again. A webhook or
+/// plugin delivers row by row: a failed run of one also sees the rows it
+/// delivered, and the rows that went away, so only the rest come back.
+async fn settle(vault: &Vault, task: &Entity, pending: &Pending, session: Option<String>, ended: Ended, delivered: Option<&[Json]>) -> Result<()> {
     let mut s = state(vault, task).await?.unwrap_or_default();
     s.last_run = pending.started;
     if ended == Ended::Failed {
         s.failures += 1;
+        if let Some(delivered) = delivered {
+            let mut rows: Vec<Json> = s.rows.iter().filter(|r| pending.rows.contains(r)).cloned().collect();
+            rows.extend(delivered.iter().filter(|r| !rows.contains(r)).cloned().collect::<Vec<_>>());
+            s.rows = rows;
+        }
     } else {
         s.rows = pending.rows.clone();
         s.failures = 0;
@@ -785,10 +860,10 @@ async fn run_command(vault: &Vault, eval: &Evaluation, task: &Task, r: &Runner, 
 /// Make a webhook's requests: one per row the `when` query gained, or one
 /// for a task without `when`. Each body is filled from the row's columns,
 /// then `task`, `run` and `prompt`.
-async fn run_webhook(eval: &Evaluation, task: &Task, hook: &Webhook, run: &str, env: Option<&std::path::Path>) -> (String, Vec<String>) {
+async fn run_webhook(eval: &Evaluation, task: &Task, hook: &Webhook, run: &str, env: Option<&std::path::Path>) -> (String, Vec<String>, Vec<Json>) {
     let env = match env.map(runner::env_file).transpose() {
         Ok(env) => env.unwrap_or_default(),
-        Err(e) => return (String::new(), vec![e.to_string()]),
+        Err(e) => return (String::new(), vec![e.to_string()], vec![]),
     };
     let mut base = Map::new();
     base.insert("task".into(), json!(task.path.0));
@@ -804,12 +879,66 @@ async fn run_webhook(eval: &Evaluation, task: &Task, hook: &Webhook, run: &str, 
         None => vec![base.clone()],
     };
     let sent = webhook::send(hook, requests, &env).await;
+    let delivered = if task.when.is_some() { eval.added.iter().take(sent.delivered).cloned().collect() } else { vec![] };
     let (content, cut) = truncate_bytes(sent.content.as_bytes(), MAX_CONTENT_BYTES);
     let mut errors: Vec<String> = sent.error.into_iter().collect();
     if cut {
         errors.push(format!("output truncated to {MAX_CONTENT_BYTES} bytes"));
     }
-    (content, errors)
+    (content, errors, delivered)
+}
+
+/// Invoke a plugin: once per row the `when` query gained, its input filled
+/// from the row's columns, then `task` and `run`; or once, with the task's
+/// input, for a task without `when`. A failed row doesn't stop the rest.
+/// It writes as `agent`, the task's own session, so its writes don't wake it.
+async fn run_plugin(agent: &Vault, eval: &Evaluation, task: &Task, p: &PluginRun, run: &str, env: Option<&std::path::Path>) -> (String, Vec<String>, Vec<Json>) {
+    let (env, template) = match (env.map(runner::env_file).transpose(), task.input()) {
+        (Ok(env), Ok(t)) => (env.unwrap_or_default(), t),
+        (Err(e), _) | (_, Err(e)) => return (String::new(), vec![e.to_string()], vec![]),
+    };
+    let mut base = Map::new();
+    base.insert("task".into(), json!(task.path.0));
+    base.insert("run".into(), json!(run));
+    let calls: Vec<(Option<&Json>, Json)> = match &task.when {
+        Some(_) => eval
+            .added
+            .iter()
+            .map(|row| {
+                let mut vars = row.as_object().cloned().unwrap_or_default();
+                vars.extend(base.clone());
+                (Some(row), webhook::fill(&template, &vars))
+            })
+            .collect(),
+        None => vec![(None, template)],
+    };
+    let (mut content, mut errors, mut delivered) = (String::new(), Vec::new(), Vec::new());
+    if calls.is_empty() {
+        content.push_str("Nothing to invoke.\n");
+    }
+    for (i, (row, input)) in calls.into_iter().enumerate() {
+        let _ = writeln!(content, "→ {} {input}", task.entry());
+        let opts = plugin::Options { env: env.clone(), id: Some(format!("{run}#{i}")), ..Default::default() };
+        let o = plugin::run(agent, &p.code, &p.folder, task.entry(), input, plugin::Caller::Task, opts, true).await;
+        for line in &o.logs {
+            let _ = writeln!(content, "  {line}");
+        }
+        match (o.output, o.error) {
+            (_, Some(e)) => {
+                let _ = writeln!(content, "✗ {e}");
+                errors.push(if row.is_some() { format!("row {i}: {e}") } else { e });
+            }
+            (out, None) => {
+                let _ = writeln!(content, "← {}", out.unwrap_or_default());
+                delivered.extend(row.cloned());
+            }
+        }
+    }
+    let (content, cut) = truncate_bytes(content.as_bytes(), MAX_CONTENT_BYTES);
+    if cut {
+        errors.push(format!("output truncated to {MAX_CONTENT_BYTES} bytes"));
+    }
+    (content, errors, delivered)
 }
 
 /// Claim, run, record. `None` when another process claimed the task
@@ -830,12 +959,20 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool, env: 
     }
     // The run writes as the task's own session, so its writes don't wake it.
     let agent = Vault::open_as(&vault.dir, &task.this.to_string()).await?;
-    let (mut content, errors, exit_code) = match &eval.runner {
-        None => (String::new(), vec![eval.error.clone().unwrap_or_default()], None),
-        Some(Executor::Command(r)) => run_command(vault, eval, task, r, &pending.run).await?,
+    // Webhooks and plugins deliver row by row: `delivered` is the rows that went.
+    let (mut content, errors, exit_code, delivered) = match &eval.runner {
+        None => (String::new(), vec![eval.error.clone().unwrap_or_default()], None, None),
+        Some(Executor::Command(r)) => {
+            let (content, errors, code) = run_command(vault, eval, task, r, &pending.run).await?;
+            (content, errors, code, None)
+        }
         Some(Executor::Webhook(h)) => {
-            let (content, errors) = run_webhook(eval, task, h, &pending.run, env).await;
-            (content, errors, None)
+            let (content, errors, delivered) = run_webhook(eval, task, h, &pending.run, env).await;
+            (content, errors, None, Some(delivered))
+        }
+        Some(Executor::Plugin(p)) => {
+            let (content, errors, delivered) = run_plugin(&agent, eval, task, p, &pending.run, env).await;
+            (content, errors, None, Some(delivered))
         }
     };
     let error = (!errors.is_empty()).then(|| errors.join("; "));
@@ -849,10 +986,11 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool, env: 
     if ended == Ended::Dead {
         tags.push(DEAD_LETTER);
         let _ = write!(content, "\n\n---\nNot delivered, after {MAX_ATTEMPTS} attempts:\n");
-        for r in &eval.added {
+        for r in eval.added.iter().filter(|r| !delivered.as_ref().is_some_and(|d| d.contains(r))) {
             let _ = writeln!(content, "+ {r}");
         }
-        for r in &eval.removed {
+        // A webhook or plugin is sent nothing for a row that went away.
+        for r in eval.removed.iter().filter(|_| delivered.is_none()) {
             let _ = writeln!(content, "- {r}");
         }
     }
@@ -872,7 +1010,7 @@ pub async fn fire(vault: &Vault, eval: &Evaluation, now: u64, force: bool, env: 
     fields.insert("tag".into(), json!(tags));
     let receipt = Put { path: Some(pending.run.clone()), fields, ..Default::default() };
     concept::put(&agent, "run", receipt, true).await?;
-    settle(vault, &task.this, &pending, Some(agent.session()), ended).await?;
+    settle(vault, &task.this, &pending, Some(agent.session()), ended, delivered.as_deref()).await?;
     Ok(Some(Fired { task: task.path.0.clone(), run: pending.run, exit_code, error }))
 }
 
@@ -889,7 +1027,7 @@ async fn recover(vault: &Vault, entity: &Entity) -> Result<()> {
             Some(_) if receipt.texts(note::TAG).iter().any(|t| t == DEAD_LETTER) => Ended::Dead,
             Some(_) => Ended::Failed,
         };
-        settle(vault, entity, p, None, ended).await?;
+        settle(vault, entity, p, None, ended, None).await?;
     }
     Ok(())
 }

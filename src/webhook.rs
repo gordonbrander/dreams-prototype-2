@@ -37,9 +37,15 @@ pub async fn of(vault: &Vault, entity: &Entity) -> Result<Option<Webhook>> {
 /// `$NAME` and `${NAME}` replaced from `env`, then the process
 /// environment. An unset name is an error; a `$` before anything else stays.
 pub fn expand_env(text: &str, env: &[(String, String)]) -> Result<String> {
-    let lookup = |name: &str| {
-        env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok())
-    };
+    expand_with(text, |name| {
+        let found = env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok());
+        found.ok_or_else(|| Error::invalid(format!("${name} is not set; add it to the env file")))
+    })
+}
+
+/// `$NAME` and `${NAME}` replaced by what `lookup` gives for NAME; a `$`
+/// before anything else stays.
+pub fn expand_with<E>(text: &str, mut lookup: impl FnMut(&str) -> std::result::Result<String, E>) -> std::result::Result<String, E> {
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::new();
     let mut rest = text;
@@ -61,7 +67,7 @@ pub fn expand_env(text: &str, env: &[(String, String)]) -> Result<String> {
             rest = after;
             continue;
         }
-        out.push_str(&lookup(name).ok_or_else(|| Error::invalid(format!("${name} is not set; add it to the env file")))?);
+        out.push_str(&lookup(name)?);
         rest = &after[len..];
     }
     out.push_str(rest);
@@ -110,6 +116,8 @@ pub struct Sent {
     /// One line per request, `METHOD <url as written> → status`, then the response.
     pub content: String,
     pub error: Option<String>,
+    /// How many requests, from the first, succeeded.
+    pub delivered: usize,
 }
 
 /// Make one request per entry of `requests` (each the vars for one body),
@@ -149,6 +157,7 @@ fn send_blocking(hook: &Webhook, requests: &[Map<String, Json>], env: &[(String,
                     sent.error = Some(format!("{} {} answered {status}", hook.method(), hook.url.0));
                     break;
                 }
+                sent.delivered += 1;
             }
             Err(e) => {
                 sent.content.push_str("failed\n\n");

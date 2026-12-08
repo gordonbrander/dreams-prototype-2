@@ -163,6 +163,7 @@ enum TaskCmd {
     /// Write a task. It runs only after `task deploy`.
     Add {
         path: String,
+        /// A runner, a webhook, or a plugin (its folder or its plugin.yaml).
         #[arg(long)]
         runner: String,
         #[arg(long)]
@@ -189,6 +190,12 @@ enum TaskCmd {
         /// Give the agent only this skill, by name (repeat for more). Default: every skill.
         #[arg(long)]
         skill: Vec<String>,
+        /// A plugin task's entry: `main` (the default) or a tool's name.
+        #[arg(long)]
+        entry: Option<String>,
+        /// A plugin task's input, as JSON: `{name}` in its strings is filled from each new row.
+        #[arg(long)]
+        input: Option<String>,
     },
     /// Every task and its state on this device.
     List,
@@ -863,8 +870,13 @@ async fn task_cmd(
     confirm: Confirm<'_>,
 ) -> anyhow::Result<()> {
     match cmd {
-        TaskCmd::Add { path, runner, every, prompt, title, cwd, when, tag, glob, concept, skill } => {
+        TaskCmd::Add { path, runner, every, prompt, title, cwd, when, tag, glob, concept, skill, entry, input } => {
             runner::parse_duration(&every)?;
+            // A plugin is named by its folder as often as by its manifest.
+            let runner = match plugin::entity_of(v, &runner).await {
+                Ok(e) if plugin::of(v, &e).await.is_ok_and(|p| p.is_some()) => e.to_string(),
+                _ => runner,
+            };
             let prompt = match prompt.as_deref() {
                 Some("-") => Some(read_text(Path::new("-"), stdin)?),
                 _ => prompt,
@@ -892,6 +904,13 @@ async fn task_cmd(
             }
             if !skill.is_empty() {
                 put = put.field("skills", json!(skill));
+            }
+            if let Some(e) = entry {
+                put = put.field("entry", json!(e));
+            }
+            if let Some(i) = input {
+                let i: Json = serde_json::from_str(&i).map_err(|e| Error::invalid(format!("--input must be JSON: {e}")))?;
+                put = put.field("input", i);
             }
             concept::put(v, "task", put, true).await?;
             writeln!(out, "wrote {path}; it runs here after `dreams task deploy {path}`")?;

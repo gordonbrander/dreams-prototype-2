@@ -118,7 +118,6 @@ const REMOVED: [&str; 12] = [
 
 /// State the host functions and the interrupt share.
 #[derive(Default)]
-#[allow(dead_code)] // `sent` counts requests: @dreams/http
 pub(crate) struct Shared {
     pub violation: Option<String>,
     pub logs: Vec<String>,
@@ -150,15 +149,14 @@ impl Shared {
 }
 
 /// What the host functions of one state see.
-#[allow(dead_code)] // `checking` and `guard` are for @dreams/http and @dreams/vault
 pub(crate) struct Host<'a> {
     pub inv: &'a Invocation<'a>,
     pub shared: Rc<RefCell<Shared>>,
     /// `plugin check`: capabilities fail, pure helpers work.
     pub checking: bool,
+    pub deadline: Instant,
 }
 
-#[allow(dead_code)]
 impl Host<'_> {
     /// Refuse a capability while checking, or once a violation happened.
     pub fn guard(&self, lua: &Lua) -> mlua::Result<()> {
@@ -173,8 +171,9 @@ impl Host<'_> {
 
     /// Record a violation and raise it.
     pub fn violate(&self, lua: &Lua, message: &str) -> mlua::Error {
-        self.shared.borrow_mut().violate(message);
-        fail(lua, message)
+        let located = format!("{}{message}", here(lua));
+        self.shared.borrow_mut().violate(&located);
+        mlua::Error::runtime(located)
     }
 
     /// Refuse a helper's input over the response limit: it runs in Rust,
@@ -354,7 +353,7 @@ fn sandboxed<R>(
     for name in REMOVED {
         globals.set(name, Value::Nil)?;
     }
-    let host = Host { inv, shared: shared.clone(), checking };
+    let host = Host { inv, shared: shared.clone(), checking, deadline };
     let result = lua.scope(|scope| {
         let modules = host_modules(&lua, scope, &host)?;
         globals.set("print", modules["log"].get::<Function>("info")?)?;
@@ -479,6 +478,10 @@ fn host_modules<'s>(
         Ok(t)
     };
     let f = |func: Function| Value::Function(func);
+
+    // @dreams/http
+    let fetch = scope.create_function(|lua, args: Table| crate::plugin::http::fetch(lua, host, args))?;
+    modules.insert("http", table(vec![("fetch", f(fetch))])?);
 
     // @dreams/json
     let encode = scope.create_function(|lua, v: Value| {

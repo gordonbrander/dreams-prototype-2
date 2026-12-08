@@ -6,6 +6,7 @@
 //! PluginVersion, and every invocation runs that version, never the live
 //! notes. Tasks invoke plugins on a schedule; `serve` offers their tools.
 
+pub mod http;
 pub mod runtime;
 pub mod schema;
 
@@ -406,7 +407,8 @@ impl Plugin {
     }
 }
 
-fn folder_of(path: &str) -> Option<String> {
+/// The folder of a manifest at `path`, ending in `/`; None unless it is a `plugin.yaml`.
+pub fn folder_of(path: &str) -> Option<String> {
     path.strip_suffix(MANIFEST).filter(|f| f.is_empty() || f.ends_with('/')).map(str::to_string)
 }
 
@@ -679,7 +681,22 @@ pub async fn plan(vault: &Vault, href: &str, env: Option<&std::path::Path>) -> R
 
 /// The confirmation text: grants, warnings, then every module's source.
 fn describe(p: &PluginPlan, m: &Manifest, modules: &BTreeMap<String, String>, env: Option<&std::path::Path>) -> String {
-    let mut t = format!("{}  (now {})\n", p.path, p.now);
+    let code = Code { manifest: m.clone(), modules: modules.clone() };
+    describe_code(&p.path, &p.now, &code, &p.added, &p.missing_secrets, env)
+}
+
+/// What a person confirms before code runs: the manifest's grants and
+/// budget, warnings, grants new since the deployed version, and every module.
+pub fn describe_code(
+    path: &str,
+    now: &str,
+    code: &Code,
+    added: &[String],
+    missing: &[String],
+    env: Option<&std::path::Path>,
+) -> String {
+    let (m, modules) = (&code.manifest, &code.modules);
+    let mut t = format!("{path}  (now {now})\n");
     let _ = writeln!(t, "  name:     {}  (api {})", m.name, m.api);
     let hosts = if m.hosts.is_empty() {
         "none".into()
@@ -707,20 +724,20 @@ fn describe(p: &PluginPlan, m: &Manifest, modules: &BTreeMap<String, String>, en
         l.requests,
         runtime::size_text(l.response)
     );
-    if p.exfil {
+    if m.exfil() {
         let _ = writeln!(
             t,
             "  WARNING:  it can read your vault and reach the network: what it reads could be sent to {}",
             m.hosts.join(", ")
         );
     }
-    for n in &p.missing_secrets {
+    for n in missing {
         let _ =
             writeln!(t, "  missing secret: {n} (not in {})", env.map(|e| e.display().to_string()).unwrap_or_default());
     }
-    if !p.added.is_empty() {
+    if !added.is_empty() {
         let _ = writeln!(t, "  new since the deployed version:");
-        for a in &p.added {
+        for a in added {
             let _ = writeln!(t, "    + {a}");
         }
     }
