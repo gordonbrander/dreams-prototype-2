@@ -80,6 +80,26 @@ pub struct Schedule {
     pub failures: Option<Failures>,
 }
 
+/// The plugin this deploy is for
+#[derive(Attribute, Clone, PartialEq)]
+#[domain("dreams.deploy")]
+pub struct Plugin(pub Entity);
+
+/// This device's deploy of one plugin: the version it runs, and whether it
+/// runs. Like a schedule, it lives in the local repository.
+#[derive(Concept, Clone, Debug)]
+pub struct PluginDeploy {
+    pub this: Entity,
+    pub plugin: Plugin,
+    pub version: Version,
+    pub enabled: Enabled,
+}
+
+/// A plugin deploy's entity, derived from its plugin's manifest.
+pub fn plugin_entity(plugin: &Entity) -> Entity {
+    Entity::of(&("dreams.deploy-plugin", plugin.to_string()))
+}
+
 /// A schedule's entity, derived from its task.
 pub fn entity(task: &Entity) -> Entity {
     Entity::of(&("dreams.deploy", task.to_string()))

@@ -26,6 +26,7 @@ pub mod entity;
 pub mod http;
 pub mod webhook;
 pub mod pack;
+pub mod plugin;
 
 pub use note::Note;
 pub use task::{Task, TaskVersion};
@@ -38,6 +39,7 @@ pub use prompt::Prompt;
 pub use bookmark::Bookmark;
 pub use daily::Daily;
 pub use webhook::{Webhook, WebhookVersion};
+pub use plugin::{Plugin, PluginVersion};
 
 fn notation<C: Descriptor<ConceptDescriptor>>() -> Json {
     serde_json::to_value(C::descriptor()).expect("a concept descriptor serializes")
@@ -62,6 +64,8 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
         ("daily", notation::<Daily>()),
         ("concept", notation::<concept::Definition>()),
         ("pack", notation::<pack::Manifest>()),
+        ("plugin", notation::<Plugin>()),
+        ("plugin-version", notation::<PluginVersion>()),
     ]
 }
 
@@ -69,7 +73,23 @@ pub fn builtins() -> Vec<(&'static str, Json)> {
 /// and concept writes take JSON for them.
 // ponytail: a fixed list, so user concepts can't opt in; the upgrade is a
 // dreams.attribute/format fact on the attribute's identity, seeded from this.
-pub const JSON_TEXT: [&str; 5] = [crate::runner::COMMAND, crate::task::WHEN, crate::task::SKILLS, crate::webhook::HEADER, crate::webhook::BODY];
+// `read` is here too: the bare string `all` stays a string, an object is stored as its JSON.
+pub const JSON_TEXT: &[&str] = &[
+    crate::runner::COMMAND,
+    crate::task::WHEN,
+    crate::task::SKILLS,
+    crate::task::INPUT,
+    crate::webhook::HEADER,
+    crate::webhook::BODY,
+    crate::plugin::HOSTS,
+    crate::plugin::SECRETS,
+    crate::plugin::READ,
+    crate::plugin::WRITE,
+    crate::plugin::LIMITS,
+    crate::plugin::MAIN,
+    crate::plugin::TOOLS,
+    crate::plugin::MODULES,
+];
 
 /// Built-in attributes that belong to no concept, in formal notation.
 pub fn attributes() -> Vec<Json> {
@@ -160,6 +180,18 @@ mod tests {
             (crate::pack::NAME, pack::Name::the().to_string()),
             (crate::pack::PACK, pack::Pack::the().to_string()),
             (crate::pack::SESSION, pack::Session::the().to_string()),
+            (crate::task::ENTRY, task::Entry::the().to_string()),
+            (crate::task::INPUT, task::Input::the().to_string()),
+            (crate::plugin::NAME, plugin::Name::the().to_string()),
+            (crate::plugin::API, plugin::Api::the().to_string()),
+            (crate::plugin::HOSTS, plugin::Hosts::the().to_string()),
+            (crate::plugin::SECRETS, plugin::Secrets::the().to_string()),
+            (crate::plugin::READ, plugin::Read::the().to_string()),
+            (crate::plugin::WRITE, plugin::Write::the().to_string()),
+            (crate::plugin::LIMITS, plugin::Limits::the().to_string()),
+            (crate::plugin::MAIN, plugin::Main::the().to_string()),
+            (crate::plugin::TOOLS, plugin::Tools::the().to_string()),
+            (crate::plugin::MODULES, plugin::Modules::the().to_string()),
         ] {
             assert_eq!(constant, the);
         }

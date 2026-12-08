@@ -25,6 +25,7 @@ use crate::concept;
 use crate::entity;
 use crate::note;
 use crate::peer;
+use crate::plugin;
 use crate::search::Search;
 use crate::seed;
 use crate::value::to_json;
@@ -116,6 +117,9 @@ enum Command {
     /// Runners: the commands that start agents.
     #[command(subcommand)]
     Runner(RunnerCmd),
+    /// Plugins: sandboxed Luau code in the vault, beside a plugin.yaml.
+    #[command(subcommand)]
+    Plugin(PluginCmd),
     /// Turn any URL into a feed: preview it, or --subscribe to save it. Also `feed list` and `feed pull`.
     Feed(FeedArgs),
     /// Fire every due task once, then exit.
@@ -208,6 +212,41 @@ enum TaskCmd {
     },
     /// A task's receipts, newest first.
     Runs { task: String },
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// Every plugin: its path, name, status on this device, and tools.
+    List,
+    /// Run every check a deploy runs: prints ok, or the first error.
+    Check { plugin: String },
+    /// Show a plugin's grants and code, and run it here after you confirm.
+    /// Needs a person at a terminal: an agent can't deploy.
+    Deploy {
+        plugin: String,
+        /// The env file its secrets come from: the deploy lists any it doesn't set.
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
+    /// Stop running a plugin on this device.
+    Disable { plugin: String },
+    /// Invoke a deployed plugin, or dry-run one that isn't.
+    Invoke {
+        plugin: String,
+        /// `main`, or a tool's name.
+        #[arg(long, default_value = "main")]
+        entry: String,
+        /// The input, as JSON, or `-` to read it from stdin. Default: {}.
+        #[arg(long)]
+        input: Option<String>,
+        /// Make no writes and send nothing but GET and HEAD; list what it would do.
+        /// A plugin that isn't deployed gets no network at all.
+        #[arg(long)]
+        dry_run: bool,
+        /// The env file its secrets come from.
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -687,6 +726,7 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 }
             }
         }
+        Command::Plugin(cmd) => plugin_cmd(cmd, &open(&dir, &cli.session).await?, stdin, out, json, confirm).await?,
         Command::Feed(args) => {
             let v = open(&dir, &cli.session).await?;
             match (args.cmd, args.url) {
@@ -917,6 +957,93 @@ async fn task_cmd(
         TaskCmd::Runs { task: href } => {
             let runs: Vec<Json> = task::runs(v, &href).await?.iter().map(|n| Json::Object(n.to_json())).collect();
             print_json(out, &runs)?;
+        }
+    }
+    Ok(())
+}
+
+async fn plugin_cmd(
+    cmd: PluginCmd,
+    v: &Vault,
+    stdin: &mut dyn Read,
+    out: &mut dyn Write,
+    json: bool,
+    confirm: Confirm<'_>,
+) -> anyhow::Result<()> {
+    match cmd {
+        PluginCmd::List => {
+            let mut rows = Vec::new();
+            for (path, _, found) in plugin::all(v).await? {
+                rows.push(match found {
+                    Ok(p) => {
+                        let tools: Vec<String> = p.manifest.tools.keys().map(|t| format!("{}_{t}", p.manifest.name)).collect();
+                        json!({"path": path, "name": p.manifest.name, "status": plugin::status(v, &p).await?, "tools": tools})
+                    }
+                    Err(e) => json!({"path": path, "error": e.to_string()}),
+                });
+            }
+            if json {
+                print_json(out, &rows)?;
+            } else {
+                let text = |j: &Json, k: &str| j[k].as_str().unwrap_or_default().to_string();
+                let rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| {
+                        let tools = r["tools"].as_array().map(|t| t.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(", "));
+                        vec![text(r, "path"), text(r, "name"), text(r, "status"), tools.unwrap_or_else(|| text(r, "error"))]
+                    })
+                    .collect();
+                table(out, &["PLUGIN", "NAME", "STATUS", "TOOLS"], &rows)?;
+            }
+        }
+        PluginCmd::Check { plugin: href } => {
+            let p = plugin::find(v, &href).await?;
+            plugin::check(v, &p).await?;
+            writeln!(out, "ok")?;
+        }
+        PluginCmd::Deploy { plugin: href, env } => {
+            let plan = plugin::plan(v, &href, env.as_deref()).await?;
+            if plan.is_empty() {
+                writeln!(out, "nothing to deploy: {href} is deployed as it is")?;
+                return Ok(());
+            }
+            for p in &plan {
+                write!(out, "{}", p.describe())?;
+            }
+            if !confirm("Deploy this plugin on this device?")? {
+                writeln!(out, "nothing deployed")?;
+                return Ok(());
+            }
+            for path in plugin::apply(v, &plan).await? {
+                writeln!(out, "deployed {path}")?;
+            }
+        }
+        PluginCmd::Disable { plugin: href } => {
+            plugin::disable(v, &href).await?;
+            writeln!(out, "disabled {href}")?;
+        }
+        PluginCmd::Invoke { plugin: href, entry, input, dry_run, env } => {
+            let input = match input.as_deref() {
+                None => json!({}),
+                Some("-") => serde_json::from_str(&read_text(Path::new("-"), stdin)?)?,
+                Some(text) => serde_json::from_str(text).map_err(|e| Error::invalid(format!("--input must be JSON: {e}")))?,
+            };
+            let env = env.as_deref().map(runner::env_file).transpose()?.unwrap_or_default();
+            let opts = plugin::Options { env, dry_run, ..Default::default() };
+            let o = plugin::invoke(v, &href, &entry, input, plugin::Caller::Cli, opts).await?;
+            if dry_run || json {
+                print_json(out, &json!({"output": o.output, "error": o.error, "requests": o.requests, "writes": o.writes, "logs": o.logs}))?;
+            } else {
+                for line in &o.logs {
+                    eprintln!("{line}");
+                }
+                if let Some(output) = &o.output {
+                    print_json(out, output)?;
+                }
+            }
+            if let Some(e) = o.error {
+                return Err(Error::invalid(e).into());
+            }
         }
     }
     Ok(())

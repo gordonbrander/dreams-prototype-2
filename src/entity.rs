@@ -234,7 +234,11 @@ pub async fn changes(vault: &Vault, put: &Put, trusted: bool) -> Result<(Entity,
         }
         set.insert(PATH.into(), Set::text(path.clone()));
     }
-    if let Some(content) = set.get(CONTENT).and_then(|s| s.values.first()).and_then(value::text) {
+    // A Lua module's `[[long strings]]` are code, not links.
+    let lua = put.path.as_deref().or(old.path()).is_some_and(|p| p.ends_with(".lua"));
+    if let Some(content) = set.get(CONTENT).and_then(|s| s.values.first()).and_then(value::text)
+        && !lua
+    {
         let links = note::links(vault, content).await?;
         set.insert(LINK.into(), Set::all(links.entities.into_iter().map(Value::Entity).collect()));
         set.insert(DANGLING.into(), Set::all(links.dangling.into_iter().map(Value::String).collect()));

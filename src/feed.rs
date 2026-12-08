@@ -294,7 +294,7 @@ impl NewItem {
     fn of(d: &Draft, path: Option<String>) -> NewItem {
         // Content is often HTML.
         let content = d.content.clone().unwrap_or_default();
-        let text = html2text::config::plain_no_decorate().string_from_read(content.as_bytes(), 10_000).unwrap_or(content);
+        let text = crate::text::html_text(&content);
         NewItem {
             path,
             title: d.title.clone().unwrap_or_default(),

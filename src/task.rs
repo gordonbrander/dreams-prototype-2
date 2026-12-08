@@ -41,6 +41,8 @@ pub const PROMPT: &str = "dreams.task/prompt";
 pub const WHEN: &str = "dreams.task/when";
 pub const CWD: &str = "dreams.task/cwd";
 pub const SKILLS: &str = "dreams.task/skills";
+pub const ENTRY: &str = "dreams.task/entry";
+pub const INPUT: &str = "dreams.task/input";
 pub const RUN_TASK: &str = "dreams.run/task";
 pub const RUN_VERSION: &str = "dreams.run/version";
 pub const RUN_ERROR: &str = "dreams.run/error";
@@ -191,6 +193,8 @@ async fn load_version(vault: &Vault, version: &Entity, live: &Task) -> Result<(T
         when: v.when,
         cwd: v.cwd,
         skills: v.skills,
+        entry: v.entry,
+        input: v.input,
     };
     task.check()?;
     runner.check()?;

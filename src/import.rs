@@ -65,9 +65,11 @@ pub struct FileResult {
     pub error: Option<String>,
 }
 
-/// Parse a document by its path's extension. Unknown extensions are Markdown.
+/// Parse a document by its path's extension. Unknown extensions are
+/// Markdown. A `.lua` file is a plugin module: its text is its content, whole.
 pub fn parse(path: &str, text: &str) -> Result<Map<String, Json>> {
     match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some("lua") => Ok(Map::from_iter([("content".to_string(), json!(text))])),
         Some("json") => match serde_json::from_str::<Json>(text)? {
             Json::Object(m) => Ok(m),
             _ => Err(Error::invalid("a JSON document must be an object")),
@@ -101,7 +103,7 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
         if path.is_dir() {
             walk(&path, files)?;
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("md" | "markdown" | "json" | "yaml" | "yml")) {
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("md" | "markdown" | "json" | "yaml" | "yml" | "lua")) {
             files.push(path);
         }
     }
@@ -569,6 +571,7 @@ async fn path_of(vault: &Vault, v: Json) -> Result<Json> {
 /// A document as the text of a file at `path`, in the format its extension names.
 pub fn format(path: &str, doc: &Map<String, Json>) -> Result<String> {
     Ok(match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some("lua") => doc.get("content").and_then(Json::as_str).unwrap_or_default().to_string(),
         Some("json") => serde_json::to_string_pretty(doc)? + "\n",
         Some("yaml" | "yml") => serde_yaml_ng::to_string(doc).map_err(|e| Error::invalid(e.to_string()))?,
         _ => markdown::render(doc),

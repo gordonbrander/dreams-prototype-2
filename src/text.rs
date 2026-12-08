@@ -47,6 +47,12 @@ pub fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// HTML as plain text: tags, scripts and styles dropped, wrapped at 10,000
+/// columns so lines stay whole. Text that isn't HTML comes back as it is.
+pub fn html_text(html: &str) -> String {
+    html2text::config::plain_no_decorate().string_from_read(html.as_bytes(), 10_000).unwrap_or_else(|_| html.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

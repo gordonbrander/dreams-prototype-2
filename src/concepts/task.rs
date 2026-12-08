@@ -39,6 +39,16 @@ pub struct Cwd(pub String);
 #[domain("dreams.task")]
 pub struct Skills(pub String);
 
+/// A plugin task's entry: main (the default) or a tool's name
+#[derive(Attribute, Clone, PartialEq)]
+#[domain("dreams.task")]
+pub struct Entry(pub String);
+
+/// A plugin task's input, as JSON; {name} in its strings is filled from each new row
+#[derive(Attribute, Clone, PartialEq)]
+#[domain("dreams.task")]
+pub struct Input(pub String);
+
 /// A scheduled agent. Fires every interval, or when its `when` query's results change.
 #[derive(Concept, Clone, Debug)]
 pub struct Task {
@@ -51,6 +61,8 @@ pub struct Task {
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
     pub skills: Option<Skills>,
+    pub entry: Option<Entry>,
+    pub input: Option<Input>,
 }
 
 /// A task frozen by a deploy. Its id is the hash of its facts; it never changes. It has no path: it is not a task.
@@ -64,6 +76,8 @@ pub struct TaskVersion {
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
     pub skills: Option<Skills>,
+    pub entry: Option<Entry>,
+    pub input: Option<Input>,
 }
 
 /// A version freezes a task with its runner's version: its id is the hash
@@ -80,6 +94,8 @@ impl TaskVersion {
             when: task.when.clone(),
             cwd: task.cwd.clone(),
             skills: task.skills.clone(),
+            entry: task.entry.clone(),
+            input: task.input.clone(),
         };
         v.this = version::id(&v.facts());
         v
@@ -96,6 +112,8 @@ impl TaskVersion {
         facts.extend(self.when.as_ref().map(|w| version::fact(When::the(), text(&w.0))));
         facts.extend(self.cwd.as_ref().map(|c| version::fact(Cwd::the(), text(&c.0))));
         facts.extend(self.skills.as_ref().map(|s| version::fact(Skills::the(), text(&s.0))));
+        facts.extend(self.entry.as_ref().map(|e| version::fact(Entry::the(), text(&e.0))));
+        facts.extend(self.input.as_ref().map(|i| version::fact(Input::the(), text(&i.0))));
         facts
     }
 
@@ -114,7 +132,19 @@ impl Task {
 
     pub fn check(&self) -> Result<()> {
         self.every_secs()?;
+        self.input()?;
         self.skills().map(|_| ())
+    }
+
+    /// A plugin task's entry: main unless it names a tool.
+    pub fn entry(&self) -> &str {
+        self.entry.as_ref().map_or("main", |e| e.0.as_str())
+    }
+
+    /// A plugin task's input template; `{}` when it has none.
+    pub fn input(&self) -> Result<serde_json::Value> {
+        let Some(i) = &self.input else { return Ok(serde_json::json!({})) };
+        serde_json::from_str(&i.0).map_err(|e| Error::invalid(format!("task {}: input must be JSON: {e}", self.path.0)))
     }
 
     /// The names of the skills its agent gets; None for every skill.
@@ -160,6 +190,8 @@ mod tests {
             when: Some(When("{}".into())),
             cwd: Some(Cwd("w".into())),
             skills: None,
+            entry: None,
+            input: None,
         };
         let v = TaskVersion::of(&task, &RunnerVersion::of(&runner).this);
         assert_eq!(v.this.to_string(), "did:key:z6MkA6hRjaaJsVQbXcFEduEmonRyfZCLCs4kQrS1jf1nuHzy");

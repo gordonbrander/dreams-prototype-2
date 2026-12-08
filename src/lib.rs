@@ -17,6 +17,7 @@ pub mod notation;
 pub mod opml;
 pub mod pack;
 pub mod peer;
+pub mod plugin;
 pub mod note;
 pub mod prompt;
 pub mod resolve;

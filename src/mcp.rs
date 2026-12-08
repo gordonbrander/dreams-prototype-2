@@ -65,6 +65,11 @@ pub fn server_entry(exe: &Path, dir: &Path, session: Option<&str>, skills: &[Str
     json!({ "command": exe, "args": args })
 }
 
+/// The names of the built-in tools: no plugin tool may take one.
+pub fn builtin_tools() -> Vec<String> {
+    Server::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect()
+}
+
 fn to_mcp(e: Error) -> McpError {
     let data = serde_json::to_value(&e).ok();
     match e {

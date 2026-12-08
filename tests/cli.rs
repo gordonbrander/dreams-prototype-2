@@ -249,3 +249,68 @@ fn task_deploy_rejects_yes() {
     assert_eq!(code, 2);
     assert!(err.contains(&flag), "{err}");
 }
+
+#[test]
+fn a_lua_file_imports_and_exports_unchanged() {
+    let s = Sandbox::new();
+    let src = s.dir.with_extension("lua-src");
+    std::fs::create_dir_all(src.join("plugins/p")).unwrap();
+    let lua = "---\ntitle: not frontmatter\n---\nlocal s = [[x]]\nreturn { main = function() return s end }";
+    std::fs::write(src.join("plugins/p/main.lua"), lua).unwrap();
+    assert_eq!(s.json(&["import", src.to_str().unwrap()], "")["errors"], 0);
+    let raw = s.json(&["note", "get", "--raw", "plugins/p/main.lua"], "");
+    assert_eq!(raw["content"], lua);
+    assert!(raw["dreams.note"].get("dangling").is_none() && raw["dreams.note"].get("link").is_none(), "{raw}");
+    assert_eq!(s.ok(&["note", "get", "plugins/p/main.lua"], ""), lua, "get prints the module as it is");
+
+    let out = s.dir.with_extension("lua-out");
+    s.ok(&["export", out.to_str().unwrap()], "");
+    assert_eq!(std::fs::read_to_string(out.join("plugins/p/main.lua")).unwrap(), lua);
+
+    s.ok(&["note", "put", "plugins/p/other.lua"], "return [[y]]");
+    assert_eq!(s.json(&["note", "get", "--raw", "plugins/p/other.lua"], "")["content"], "return [[y]]");
+    let _ = std::fs::remove_dir_all(src);
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// A plugin that writes nothing and reaches nothing, as files.
+fn hello_plugin(s: &Sandbox) -> std::path::PathBuf {
+    let src = s.dir.with_extension("plugin-src");
+    std::fs::create_dir_all(src.join("plugins/hello")).unwrap();
+    std::fs::write(src.join("plugins/hello/plugin.yaml"), "_concept: plugin\nname: hello\napi: 1\n").unwrap();
+    std::fs::write(src.join("plugins/hello/main.lua"), "return { main = function(i) print('hi') return { hello = i.name } end }").unwrap();
+    s.ok(&["import", src.to_str().unwrap()], "");
+    src
+}
+
+#[test]
+fn plugin_deploy_needs_a_terminal() {
+    let s = Sandbox::new();
+    let src = hello_plugin(&s);
+    let (code, out, err) = s.run(&["plugin", "deploy", "plugins/hello"], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("no terminal") && out.contains("plugins/hello/plugin.yaml  (now dormant)"), "{out}{err}");
+    let list = s.json(&["plugin", "list"], "");
+    assert_eq!(list[0]["status"], "dormant", "{list}");
+    assert_eq!(s.run(&["plugin", "invoke", "plugins/hello"], "").0, 1);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+#[test]
+fn plugin_deploy_and_invoke_from_the_cli() {
+    let s = Sandbox::new();
+    let src = hello_plugin(&s);
+    assert_eq!(s.ok(&["plugin", "check", "plugins/hello"], ""), "ok\n");
+    let (code, out, err) = s.run_confirmed(&["plugin", "deploy", "plugins/hello"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("---- main.lua\n") && out.contains("deployed plugins/hello/plugin.yaml"), "{out}");
+    assert_eq!(s.json(&["plugin", "list"], "")[0]["status"], "deployed");
+    let output: Value = serde_json::from_str(&s.ok(&["plugin", "invoke", "plugins/hello", "--input", r#"{"name": "you"}"#], "")).unwrap();
+    assert_eq!(output, serde_json::json!({"hello": "you"}));
+    let full = s.json(&["plugin", "invoke", "plugins/hello", "--input", "-"], r#"{"name": "me"}"#);
+    assert_eq!(full["logs"][0], "main.lua:1: hi");
+    let (code, _, err) = s.run(&["plugin", "invoke", "plugins/hello", "--entry", "nope"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("has no tool nope"), "{err}");
+    let _ = std::fs::remove_dir_all(src);
+}
