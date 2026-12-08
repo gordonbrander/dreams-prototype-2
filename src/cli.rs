@@ -189,12 +189,8 @@ enum TaskCmd {
     /// Every task and its state on this device.
     List,
     /// Run a task (or every task) as it is now on this device, after you confirm.
-    Deploy {
-        task: Option<String>,
-        /// Don't ask.
-        #[arg(long)]
-        yes: bool,
-    },
+    /// Needs a person at a terminal: an agent can't deploy.
+    Deploy { task: Option<String> },
     /// Stop running a task on this device.
     Disable { task: String },
     /// Delete a task note. Its receipts stay.
@@ -452,6 +448,9 @@ pub const STACK: usize = 64 << 20;
 pub type Confirm<'a> = &'a mut (dyn FnMut(&str) -> io::Result<bool> + Send);
 
 /// Ask on the controlling terminal, not on stdin, which can hold a task prompt.
+/// A process with no terminal (a daemon's agent, most agent shells) fails
+/// here: that is what keeps deploys for people.
+// ponytail: TIOCSTI can still type into a terminal on old Linux kernels; macOS and Linux 6.2+ block it.
 pub fn tty_confirm(text: &str) -> io::Result<bool> {
     let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     write!(tty, "{text} [y/N] ")?;
@@ -877,7 +876,7 @@ async fn task_cmd(
                 }
             }
         }
-        TaskCmd::Deploy { task: href, yes } => {
+        TaskCmd::Deploy { task: href } => {
             let plan = task::plan(v, href.as_deref()).await?;
             if plan.is_empty() {
                 writeln!(out, "nothing to deploy")?;
@@ -885,7 +884,7 @@ async fn task_cmd(
             }
             let text: String = plan.iter().map(task::Deploy::describe).collect::<Vec<_>>().join("\n");
             write!(out, "{text}")?;
-            if !yes && !confirm("Deploy these tasks on this device?")? {
+            if !confirm("Deploy these tasks on this device?")? {
                 writeln!(out, "nothing deployed")?;
                 return Ok(());
             }

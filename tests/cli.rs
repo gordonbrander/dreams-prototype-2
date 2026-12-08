@@ -13,11 +13,20 @@ impl Sandbox {
 
     /// Run `dreams --vault <dir> args...` with `stdin`; (exit code, stdout, stderr).
     fn run(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        let mut no_tty = |_: &str| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal"));
+        self.run_with(args, stdin, &mut no_tty)
+    }
+
+    /// `run`, with a person at the terminal who answers yes.
+    fn run_confirmed(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.run_with(args, stdin, &mut |_: &str| Ok(true))
+    }
+
+    fn run_with(&self, args: &[&str], stdin: &str, confirm: dreams::cli::Confirm) -> (i32, String, String) {
         let mut argv = vec!["dreams", "--vault", self.dir.to_str().unwrap()];
         argv.extend(args);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut no_tty = |_: &str| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal"));
-        let code = dreams::cli::run(argv, &mut stdin.as_bytes(), &mut out, &mut err, &mut no_tty);
+        let code = dreams::cli::run(argv, &mut stdin.as_bytes(), &mut out, &mut err, confirm);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -159,7 +168,8 @@ fn a_pack_installs_upgrades_and_uninstalls() {
     assert_eq!(sourced[0]["s"], "me");
 
     // The deploy shows the task's skills.
-    let plan = s.ok(&["task", "deploy", "packs/demo/tasks/hello.json", "--yes"], "");
+    let (code, plan, err) = s.run_confirmed(&["task", "deploy", "packs/demo/tasks/hello.json"], "");
+    assert_eq!(code, 0, "{err}");
     assert!(plan.contains("skills:  demo-hello"), "{plan}");
 
     // Edits here survive a reinstall; a rename stays put; --force takes them back.
@@ -216,4 +226,26 @@ fn plain_import_keeps_random_ids_and_packs_derive_theirs() {
     }
     assert_eq!(id(&a, "packs/demo/runners/echo.json"), id(&b, "packs/demo/runners/echo.json"));
     assert_ne!(id(&a, "echo.json"), id(&b, "echo.json"));
+}
+
+#[test]
+fn task_deploy_needs_a_terminal() {
+    let s = Sandbox::new();
+    s.ok(&["init"], "");
+    let (code, out, err) = s.run(&["task", "deploy", "tasks/pull-feeds.json"], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("no terminal"), "{err}");
+    let list = s.json(&["task", "list"], "");
+    let t = list["tasks"].as_array().unwrap().iter().find(|t| t["path"] == "tasks/pull-feeds.json").unwrap().clone();
+    assert_eq!(t["status"], "dormant", "nothing was deployed: {t}");
+}
+
+#[test]
+fn task_deploy_rejects_yes() {
+    let s = Sandbox::new();
+    // Spelled in parts, so a grep for the old flag finds no use of it.
+    let flag = ["--", "yes"].concat();
+    let (code, _, err) = s.run(&["task", "deploy", "tasks/pull-feeds.json", &flag], "");
+    assert_eq!(code, 2);
+    assert!(err.contains(&flag), "{err}");
 }

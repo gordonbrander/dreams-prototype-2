@@ -634,7 +634,7 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   pack install <dir> [--force] | list | uninstall <name> [--force]
 
   task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR] [--skill NAME]...
-  task list | deploy [<task>] [--yes] | disable <task> | rm <task>
+  task list | deploy [<task>] | disable <task> | rm <task>
   task check <task> | run <task> [--now [--env FILE]] | runs <task>
   runner add <path> [--timeout 10m] -- <command>... | list
   feed <url> [-i GLOB] [-e GLOB] [-s CSS] [--link-selector CSS] [-n N] [--force-scrape] … [--subscribe [--path P] [--title T] [--instructions TEXT]] | list | pull [<feed>]
