@@ -1,0 +1,9 @@
+_concept: plugin
+name: demo-hello
+api: 1
+title: Hello
+write:
+  allow: [demo/]
+main:
+  description: Write a greeting to demo/hello.md
+  input: {type: object, properties: {name: {type: string}}}

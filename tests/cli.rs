@@ -284,6 +284,24 @@ fn hello_plugin(s: &Sandbox) -> std::path::PathBuf {
 }
 
 #[test]
+fn a_pack_installs_and_runs_its_plugin() {
+    let s = Sandbox::new();
+    let tmp = Sandbox::new();
+    std::fs::create_dir_all(&tmp.dir).unwrap();
+    let pack = demo_pack(&tmp.dir);
+    s.json(&["pack", "install", pack.to_str().unwrap()], "");
+    assert_eq!(s.ok(&["plugin", "check", "packs/demo/plugins/hello"], ""), "ok\n");
+    let dry = s.json(&["plugin", "invoke", "packs/demo/plugins/hello", "--dry-run"], "");
+    assert_eq!(dry["writes"], serde_json::json!(["put demo/hello.md (note)"]), "{dry}");
+    let (code, out, err) = s.run_confirmed(&["plugin", "deploy", "packs/demo/plugins/hello"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("writes:   demo/") && out.contains("---- lib/greet.lua"), "{out}");
+    let output = s.json(&["plugin", "invoke", "packs/demo/plugins/hello", "--input", r#"{"name": "pack"}"#], "");
+    assert_eq!(output["output"]["text"], "Hello, pack!", "{output}");
+    assert!(s.ok(&["note", "get", "demo/hello.md"], "").contains("Hello, pack!"));
+}
+
+#[test]
 fn plugin_deploy_needs_a_terminal() {
     let s = Sandbox::new();
     let src = hello_plugin(&s);

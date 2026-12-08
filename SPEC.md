@@ -87,7 +87,7 @@ A note is an entity. Its identity is a random `did:key` (`Entity::new()`), not i
 |---|---|---|---|
 | `dreams.note/path` | `text:` | `last:` | e.g. `notes/sleep.md`. A name, not an identity; renaming is one assertion. |
 | `dreams.note/title` | `text:` | `last:` | |
-| `dreams.note/content` | `text:` | `last:` | Markdown. Values over 4 KiB spill to Dialog's asset store automatically. |
+| `dreams.note/content` | `text:` | `last:` | Markdown. Stored inline as one fact, however long; nothing spills to the asset store. |
 | `dreams.note/tag` | `text:` | `all:` | One fact per tag. |
 | `dreams.note/link` | `entity:` | `all:` | Outgoing links, derived from content on write (§3.3). |
 | `dreams.note/dangling` | `text:` | `all:` | `[[targets]]` that resolve to no note yet. |
@@ -581,8 +581,53 @@ dreams marks protected entities with `dreams.note/protected = true`. A version i
 - **Leases.** Before the agent starts, the scheduler takes a lease in the local repo: the runner's timeout plus one minute. One commit to each repository finishes a run: the receipt goes to the vault, and the cursor moves and the lease is released in the local repo. They are two commits because they are two repositories.
 - **Leases are a compare-and-swap.** The lease commit is tried once on the head the scheduler read; if another process moved the local head, it reads and decides again.
 - **Crash recovery.** If dreams crashes between the two commits, the next tick finds the receipt that `pending` names and records the run without re-running.
-- **Failures keep their rows.** A run that fails (an error, a non-zero exit, a timeout, a non-2xx response) leaves the `when` rows unseen, so the next due run is sent them again; `every` spaces the retries. Rows are state, not a queue: a retry is sent the difference between the rows seen and the rows now, so it can't pile up. Volume is limited where items arrive (a feed's `limit`). The `MAX_ATTEMPTS`th failure in a row (3) gives up: its rows are spent, and its receipt is tagged `dead-letter` and lists them under "Not delivered". `dreams.deploy/failures` counts the failures.
+- **Failures keep their rows.** A run that fails (an error, a non-zero exit, a timeout, a non-2xx response) leaves the `when` rows unseen. Webhooks and plugins deliver row by row: a failed run of one counts the rows it did deliver as seen, so only the others come back, and a dead letter lists only those. Their lease covers one timeout per row, plus a minute, so the next due run is sent them again; `every` spaces the retries. Rows are state, not a queue: a retry is sent the difference between the rows seen and the rows now, so it can't pile up. Volume is limited where items arrive (a feed's `limit`). The `MAX_ATTEMPTS`th failure in a row (3) gives up: its rows are spent, and its receipt is tagged `dead-letter` and lists them under "Not delivered". `dreams.deploy/failures` counts the failures.
 - **The daemon.** `dreams daemon` ticks every `--interval`, and also wakes when the vault's head moves. `daemon install` writes a launchd or systemd unit, as in the spike.
+
+### 10.7 Plugins
+
+A plugin is sandboxed [Luau](https://luau.org) code in the vault, which tasks and agents can invoke once a person has deployed it. It is a folder: a `plugin.yaml` manifest and `.lua` modules, imported as notes whose content is the file's text (a `.lua` note derives no links).
+
+**Manifest** (`_concept: plugin`, attributes in `dreams.plugin`):
+
+| Field | Meaning |
+|---|---|
+| `name` | `[a-z0-9-]+`. Tools are offered as `<name>_<tool>`. Two deployed plugins can't share a name. |
+| `api` | `1` |
+| `hosts` | Exact hostnames it may fetch from, over HTTPS |
+| `secrets` | `NAME: host`: `$NAME` is expanded only into a request to that host |
+| `read` | `all` (the whole vault, queries included), or `{allow: [prefix…], deny: [prefix…]}`. Absent: nothing. |
+| `write` | `{allow, deny}` path prefixes. Absent: nothing. Never the plugin's own folder. |
+| `limits` | `timeout` (30s, at most 10m), `memory` (32MiB, at most 256MiB), `requests` (20, at most 1000), `response` (5MiB, at most 50MiB) |
+| `main` | Optional `{description, input, output}` JSON Schemas for the `main` entry |
+| `tools` | `name: {description, input, output}`: each an MCP tool |
+
+`main.lua` returns `{ main = function(input, ctx) … end, tools = { name = function(input, ctx) … end } }`; `ctx` is `{caller = "cli"|"agent"|"task", id, dry_run}`. Schemas use `type`, `properties`, `required`, `items`, `enum` and boolean `additionalProperties`; input is checked before the plugin runs, output after.
+
+**The sandbox.** Each invocation gets a fresh Luau state with the memory limit and a deadline, and read-only globals. `os`, `io`, `debug`, `load`, `loadstring`, `dofile`, `loadfile`, `getfenv`, `setfenv` and the stock `require` don't exist; bytecode is refused. `require("lib/x")` loads a module by its path from the plugin's root. `print` logs. Errors read `lib/x.lua:12: message`.
+
+**Host API** (`require("@dreams/<name>")`):
+
+| Module | Calls |
+|---|---|
+| `http` | `fetch{method, url, headers, query, json, body, timeout}` → `{status, ok, headers, body}`. HTTPS to a listed host, at a public address (checked when it resolves); redirects aren't followed; `$NAME` comes from the env file only, never the process environment. |
+| `vault` | `get(path [, {concept}])`, `list{prefix, tag, limit}`, `search(q [, opts])`, `query(rule [, limit])` (needs `read: all`), `put(path, doc)` (`_concept`, `_entity`, fields: partial, as MCP `put`), `delete(path)` |
+| `json`, `log`, `time`, `html`, `url`, `hash`, `base64` | Encoding, logging, time, `html.text`, `url.normalize`, SHA-256 and HMAC |
+
+A path is checked where the entity lives now, so an entity id or a put with `_entity` can't reach past a grant. Writes are stamped with the caller's session: a task's run, the server's, or the CLI's. So a plugin's writes don't wake its own task (§10.4).
+
+**Violations.** A request to an unlisted host, plain HTTP, a private address, an undeclared or wrongly bound secret, a path outside a grant, a write into its own folder, a query without `read: all`, or passing a limit is a violation: the plugin gets an error, every later host call fails, and the invocation's result is discarded even if the plugin caught the error with `pcall`. Secret values are replaced by `$NAME` in logs, errors and output.
+
+**Versions and deploys.** A plugin version freezes the manifest and every module (at most 1 MiB in all) in one entity whose id is the hash of its facts, as task versions do (§10.3). Its folder isn't part of it: the same plugin installed by a pack has the same id. `PluginDeploy` in the local repository (`dreams.deploy/plugin`, `version`, `enabled`) names the version this device runs. `dreams plugin deploy` needs a person at a terminal, as `task deploy` does; over MCP, `deploy_plugin` asks through elicitation. The confirmation shows every grant and limit, then every module's source. It warns when a plugin can both read the vault and reach the network, marks grants new since the deployed version, and, with `--env`, lists secrets the file doesn't set. An edit runs only after the next deploy.
+
+**Callers.**
+- `dreams plugin invoke <folder> [--entry E] [--input JSON] [--env FILE]` runs the deployed version.
+- **Tasks.** A task's runner may be a plugin. Its `entry` (default `main`) gets `input`, a JSON template filled per row like a webhook body; with `when`, it's invoked once per row the query gained, and a failed row doesn't stop the others. The receipt lists each call (`→ main {input}`, its logs, `← {output}` or `✗ {error}`).
+- **Agents.** `dreams serve` lists each deployed plugin's tools alongside its own, and says `tools/list_changed` when a deploy changes them. A tool name a built-in tool has is refused at deploy.
+
+**Dry run.** `plugin invoke --dry-run` writes nothing and sends nothing but GET and HEAD, and prints `{output, requests, writes, logs}`. A plugin that isn't deployed can be dry-run too, with no network at all: this is how an author tests one before asking a person to deploy it.
+
+**Secrets and `serve --env`.** Plugin secrets come from the same env file as webhooks: `daemon --env` for tasks, and `serve --env` (or `mcp-json --env`) for tools. A task's agent gets the daemon's env path in its `mcp.json`, so its tools can use the secrets. The limit: an agent that can read files outside a sandbox can read that file. Routing tool calls through the daemon would close this.
 
 ---
 
@@ -718,7 +763,8 @@ Global flags: `--vault` (env `DREAMS_VAULT`) and `--json`. `--actor` is gone; th
 | `import`/`export <dir>` | Same, plus `--domain` (§7) |
 | `pull`/`sync <peer.db>` | `remote add/list/rm [--public]`, `pull`, `sync` |
 | — | `peer add/list/rm/grant`, `publish`, `device id/add` |
-| `task add/list/deploy/disable/rm/check/run/runs` | Same. `task add --when <query-file>` alongside `--tag`, `--glob` and `--type`. |
+| `task add/list/deploy/disable/rm/check/run/runs` | Same. `task add --when <query-file>` alongside `--tag`, `--glob` and `--type`; `--entry` and `--input` for a plugin runner. `task deploy` needs a terminal. |
+| — | `plugin list`, `plugin check <plugin>`, `plugin deploy <plugin> [--env FILE]`, `plugin disable <plugin>`, `plugin invoke <plugin> [--entry E] [--input JSON\|-] [--dry-run] [--env FILE]`; `serve --env FILE`, `mcp-json --env FILE` (§10.7) |
 | `runner …`, `feed …`, `tick`, `daemon […]` | Same |
 
 ---
@@ -778,7 +824,7 @@ Global flags: `--vault` (env `DREAMS_VAULT`) and `--json`. `--actor` is gone; th
 
    `tests/dialog_smoke.rs` checks all of these except the remotes, which `tests/sync.rs` covers (fs only).
 2. **Notation ergonomics for LLMs.** Formal notation is verbose. Mitigations: `describe` descriptors to paste, the `find` and `concept` shorthands, the `dialog` skill's worked examples, and errors that teach. Measure how often agents get queries wrong. If it's often, adopting Dialog's abbreviated notation is the next step, not a new language.
-3. **Large text.** Content over 4 KiB spills to assets. Tantivy indexing reads the full value, which is fine locally but means a hydration fetch for followed vaults.
+3. **Large text.** Content is stored inline, however long; nothing spills to assets. Plugin versions cap their modules at 1 MiB in all for that reason.
 4. **`describe` cost.** Counting facts per attribute scans AEV. Cache the counts with the index and refresh them on the same catch-up.
 
 **Open questions**

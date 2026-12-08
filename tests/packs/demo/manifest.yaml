@@ -2,4 +2,4 @@ _concept: pack
 name: demo
 title: Demo pack
 content: |
-  A pack for tests: a runner, a skill, a task, a webhook, a concept and a rule.
+  A pack for tests: a runner, a skill, a task, a webhook, a concept, a rule and a plugin.

@@ -955,3 +955,73 @@ async fn a_deploy_refuses_a_tool_name_taken_by_a_built_in() {
     assert!(e.to_string().contains("tool name list_tasks is taken by a built-in tool"), "{e}");
     assert!(plugin::deployed(&v).await.unwrap().is_empty());
 }
+
+// ---- dry run and the deploy text ------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_records_posts_and_writes_without_making_them() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    let main = "local http, vault = require('@dreams/http'), require('@dreams/vault')\nreturn { main = function(i, ctx)\n  local got = http.fetch({ url = i.url })\n  local posted = http.fetch({ method = 'POST', url = i.url, json = { a = 1 } })\n  vault.put('out/x.md', { content = got.body })\n  return { got = got.body, posted = posted.dry_run, dry = ctx.dry_run }\nend }";
+    plugin(&v, "d", "hosts: ['127.0.0.1']\nwrite: {allow: [out/]}\n", &[("main.lua", main)]).await;
+    deploy(&v, "d").await;
+    let url = format!("{}/x", server.url);
+    let opts = plugin::Options { dry_run: true, policy: local(), ..Default::default() };
+    let o = plugin::invoke(&v, "plugins/d", "main", json!({"url": url}), Caller::Cli, opts).await.unwrap();
+    assert_eq!(o.output, Some(json!({"got": "ok", "posted": true, "dry": true})), "{o:?}");
+    assert_eq!(o.requests, [format!("GET {url} → 200"), format!("POST {url} (not sent: dry run)")]);
+    assert_eq!(o.writes, ["put out/x.md (note)"]);
+    assert_eq!(server.heads().len(), 1, "only the GET went out");
+    assert!(dreams::entity::find(&v, "out/x.md").await.unwrap().is_none(), "nothing was written");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_of_an_undeployed_plugin_has_no_network() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let server = Server::start();
+    files(&v, &[("in/a.md", "from the vault")]).await;
+    let main = "local http, vault = require('@dreams/http'), require('@dreams/vault')\nreturn { main = function(i)\n  local a = vault.get('in/a.md')\n  vault.put('out/a.md', { content = a.content })\n  print('read', a.content)\n  http.fetch({ url = i.url })\n  return {}\nend }";
+    plugin(&v, "u", "hosts: ['127.0.0.1']\nread: {allow: [in/]}\nwrite: {allow: [out/]}\n", &[("main.lua", main)])
+        .await;
+    let opts =
+        plugin::Options { dry_run: true, policy: local(), env: vec![("X".into(), "y".into())], ..Default::default() };
+    let o = plugin::invoke(&v, "plugins/u", "main", json!({"url": server.url}), Caller::Cli, opts).await.unwrap();
+    assert_eq!(error(&o), "main.lua:6: no network in a dry run of a plugin that isn't deployed");
+    assert!(o.violated);
+    assert_eq!(o.logs, ["main.lua:5: read from the vault"], "vault reads work within the grant");
+    assert_eq!(o.writes, ["put out/a.md (note)"]);
+    assert!(server.heads().is_empty() && dreams::entity::find(&v, "out/a.md").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deploy_text_flags_read_plus_network_and_marks_new_grants() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let main = &[("main.lua", "return { main = function() return {} end }")];
+    plugin(&v, "x", "hosts: [api.example.com]\nread: {allow: [notes/]}\n", main).await;
+    let text = plugin::plan(&v, "plugins/x", None).await.unwrap()[0].describe().to_string();
+    assert!(
+        text.contains(
+            "WARNING:  it can read your vault and reach the network: what it reads could be sent to api.example.com"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("  network:  https://api.example.com\n") && text.contains("  reads:    notes/\n"), "{text}");
+    assert!(!text.contains("new since"), "nothing is deployed yet: {text}");
+    deploy(&v, "x").await;
+
+    plugin(&v, "x", "hosts: [api.example.com, api.other.com]\nsecrets: {KEY: api.other.com}\nread: all\n", main).await;
+    let env = s.0.join("x.env");
+    std::fs::write(&env, "OTHER=1\n").unwrap();
+    let text = plugin::plan(&v, "plugins/x", Some(&env)).await.unwrap()[0].describe().to_string();
+    let new = text.split("new since the deployed version:\n").nth(1).unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        new.contains("    + network: https://api.other.com\n") && new.contains("    + secret: KEY → api.other.com\n"),
+        "{text}"
+    );
+    assert!(!new.contains("+ network: https://api.example.com"), "an old grant isn't new: {text}");
+    assert!(text.contains("reads:    the whole vault (including queries)"), "{text}");
+    assert!(text.contains(&format!("missing secret: KEY (not in {})", env.display())), "{text}");
+}

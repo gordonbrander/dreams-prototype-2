@@ -287,6 +287,7 @@ Run `/mcp` in Claude Code to check that `dreams` is connected. Other hosts take 
 | `changes` | Notes updated since a time. |
 | `list_conflicts`, `resolve_conflict` | See [Conflicts](#conflicts). |
 | `deploy_task`, `disable_task`, `list_tasks`, `run_task` | See [Dreaming](#dreaming-scheduled-tasks). |
+| `deploy_plugin`, `<plugin>_<tool>` | See [Plugins](#plugins). |
 | `feed`, `pull_feeds` | See [Feeds](#feeds). |
 
 `search`, `query` and `changes` page like MCP list methods: pass a result's `nextCursor` back as `cursor` for the next page. The server picks the page size.
@@ -300,7 +301,7 @@ Notes with `dreams.skill/name` are served as skills (`skill://<name>/SKILL.md`, 
 - Write in `dialog.*` or `dreams.deploy/*` with `transact`.
 - Change *protected* notes: the seeded runners and run receipts. The CLI can.
 - Change a version, or write `dreams.version/*`.
-- Deploy a task. Only you can, after you see what will run.
+- Deploy a task or a plugin. Only you can, after you see what will run. `task deploy` and `plugin deploy` need a terminal, so an agent's shell can't answer for you.
 
 ### Seeded skills and prompts
 
@@ -415,6 +416,52 @@ Both are dormant until you deploy them:
 
 - `tasks/brief.json` makes a daily brief and adds it to today's daily note. `every: 1d` counts from the deploy, so deploy it at the time of day you want it. Deploy it on one device only.
 - `tasks/pull-feeds.json` pulls every feed twice a day.
+
+## Plugins
+
+A plugin is sandboxed [Luau](https://luau.org) code in the vault: a folder with a `plugin.yaml` and `.lua` files. A task can run it on a schedule, and agents get its tools over MCP, once you deploy it. It can do only what its manifest lists:
+
+```yaml
+_concept: plugin
+name: exa
+api: 1
+hosts: [api.exa.ai]                   # HTTPS only, public addresses only, no redirects followed
+secrets: {EXA_API_KEY: api.exa.ai}    # $EXA_API_KEY goes only to this host, only from your env file
+write: {allow: [exa/]}                # read: all | {allow: [...], deny: [...]}; absent means none
+tools:
+  search:
+    description: Search the web with Exa
+    input: {type: object, required: [q], properties: {q: {type: string}}}
+```
+
+```lua
+-- main.lua
+local http, json = require("@dreams/http"), require("@dreams/json")
+return {
+  tools = {
+    search = function(input)
+      local res = http.fetch{ method = "POST", url = "https://api.exa.ai/search",
+        headers = { ["x-api-key"] = "$EXA_API_KEY" }, json = { query = input.q } }
+      return json.decode(res.body)
+    end,
+  },
+}
+```
+
+`require("lib/x")` loads a module from the plugin's folder. The host modules are `@dreams/http`, `@dreams/vault` (`get`, `list`, `search`, `query`, `put`, `delete`), `@dreams/json`, `log`, `time`, `html`, `url`, `hash` and `base64`. There is no `os`, `io` or `load`, and each run has a timeout and a memory limit. A request to another host, a secret sent elsewhere, or a path outside a grant stops the plugin, and its result is thrown away even if it caught the error. Secrets are replaced by `$NAME` in logs and output.
+
+```
+dreams plugin check plugins/exa                       # every check a deploy runs
+dreams plugin invoke plugins/exa --entry search --input '{"q": "luau"}' --dry-run
+dreams plugin deploy plugins/exa --env ~/.dreams.env  # shows the grants and every line; asks y/N
+dreams plugin invoke plugins/exa --entry search --input '{"q": "luau"}' --env ~/.dreams.env
+```
+
+A dry run writes nothing and sends nothing but GET and HEAD; a plugin that isn't deployed gets no network at all. The deploy freezes the manifest and code as a version, as a task deploy does: an edit runs after the next deploy. It warns when a plugin can both read your vault and reach the network, marks grants new since the deployed version, and lists secrets your env file doesn't set.
+
+- **Tasks.** A task's runner can be a plugin: `dreams task add tasks/t.json --runner plugins/exa --every 1h --when q.json --input '{"q": "{title}"}'`. With `when`, it runs once per new row; a failed row is retried alone.
+- **Agents.** `dreams serve` offers each deployed plugin's tools as `<plugin>_<tool>`. For their secrets, add `--env`: `claude mcp add-json dreams "$(dreams mcp-json --env ~/.dreams.env)"`. A task's agent gets the daemon's `--env`. An agent that can read files outside a sandbox can read that file too.
+- **Packs** can ship plugins. Deploy them like any other.
 
 ## Feeds
 
@@ -614,7 +661,7 @@ Not on remotes, yet. See [Sync](#sync-between-your-devices).
 dreams [--vault DIR] [--json] [--session NAME] <command>
 
   init | restore-defaults                     create the vault; seed the built-ins (again)
-  serve [--skill NAME]... | mcp-json          MCP over stdio; print the host's server entry
+  serve [--skill NAME]... [--env FILE] | mcp-json [--env FILE]   MCP over stdio; print the host's server entry
 
   note put <path> [FILE]                      create or update (Markdown, JSON, or YAML by extension)
   note get <path | dreams://… | did:key:…> [--raw]
@@ -633,10 +680,12 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   import <dir|file> [--domain D] | export <dir> [--concept C]
   pack install <dir> [--force] | list | uninstall <name> [--force]
 
-  task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR] [--skill NAME]...
+  task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR] [--skill NAME]... [--entry E] [--input JSON]
   task list | deploy [<task>] | disable <task> | rm <task>
   task check <task> | run <task> [--now [--env FILE]] | runs <task>
   runner add <path> [--timeout 10m] -- <command>... | list
+  plugin list | check <plugin> | deploy <plugin> [--env FILE] | disable <plugin>
+  plugin invoke <plugin> [--entry E] [--input JSON|-] [--dry-run] [--env FILE]
   feed <url> [-i GLOB] [-e GLOB] [-s CSS] [--link-selector CSS] [-n N] [--force-scrape] … [--subscribe [--path P] [--title T] [--instructions TEXT]] | list | pull [<feed>]
   tick [--env FILE] | daemon [--interval 1m] [--poll 2s] [--env FILE] | daemon install [--env FILE] | uninstall
 
