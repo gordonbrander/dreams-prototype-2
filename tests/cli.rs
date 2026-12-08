@@ -175,6 +175,17 @@ fn a_pack_installs_upgrades_and_uninstalls() {
     assert!(s.ok(&["note", "get", "packs/demo/skills/demo-hello.md"], "").contains("Say hello back."));
     assert!(s.ok(&["note", "get", "packs/demo/tasks/notify.json"], "").contains("Notify"));
 
+    // A pack link to a note renamed here follows it.
+    let echo = s.ok(&["note", "get", "packs/demo/runners/echo.json"], "");
+    s.ok(&["note", "put", "mine/echo.json"], &echo);
+    let r = s.json(&["pack", "install", dir], "");
+    assert!(r["skipped"].to_string().contains("echo.json (now mine/echo.json): edited here"), "{r}");
+    assert_eq!(r["errors"], serde_json::Value::Null, "{r}");
+    assert!(r["written"].as_array().unwrap().iter().all(|w| w["error"].is_null()), "{r}");
+    assert_eq!(s.json(&["note", "get", "packs/demo/tasks/hello.json"], "")["runner"], "mine/echo.json");
+    s.ok(&["pack", "install", "--force", dir], "");
+    assert_eq!(s.json(&["note", "get", "packs/demo/tasks/hello.json"], "")["runner"], "packs/demo/runners/echo.json");
+
     // What the pack drops is removed; a removed task stops.
     std::fs::remove_file(pack.join("tasks/hello.json")).unwrap();
     std::fs::remove_file(pack.join("rules/sourced.yaml")).unwrap();

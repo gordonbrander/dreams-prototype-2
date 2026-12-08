@@ -88,15 +88,16 @@ pub async fn find(vault: &Vault, name: &str) -> Result<Option<Entity>> {
 pub async fn install(vault: &Vault, name: &str, docs: &[(String, String)], force: bool) -> Result<Report> {
     check_name(name)?;
     let ns = format!("packs/{name}");
-    let mut opts = Options { ids: Ids::Namespace(ns.clone()), prefix: format!("{ns}/"), ..Default::default() };
+    let opts = Options { ids: Ids::Namespace(ns.clone()), prefix: format!("{ns}/"), ..Default::default() };
     let existing = find(vault, name).await?;
     let sessions = sessions(vault, existing.as_ref()).await?;
     let mut report = Report { name: name.into(), ..Default::default() };
     // Pack notes that stay as they are: still the pack's, but not written.
     let mut kept = BTreeSet::new();
+    let mut skip = BTreeSet::new();
     for (path, text) in docs {
         let Ok(doc) = import::parse(path, text) else { continue };
-        if matches!(doc.get("_concept").and_then(Json::as_str), Some("concept" | "rule")) {
+        if import::is_definition(&doc) {
             continue;
         }
         let target = import::entity_for(vault, path, &doc, &opts).await?;
@@ -110,14 +111,15 @@ pub async fn install(vault: &Vault, name: &str, docs: &[(String, String)], force
         }
         if !existing.as_ref().is_some_and(|p| links(&facts, p)) {
             report.skipped.push(format!("{at}: not from pack {name}; left alone"));
-            opts.skip.push(path.clone());
+            skip.insert(path);
         } else if !force && edited(&facts, &sessions) {
             report.skipped.push(format!("{at}: edited here; not updated (--force overwrites)"));
-            opts.skip.push(path.clone());
+            skip.insert(path);
             kept.insert(target);
         }
     }
-    report.written = import::import(vault, docs, &opts).await?;
+    let docs: Vec<_> = docs.iter().filter(|(p, _)| !skip.contains(p)).cloned().collect();
+    report.written = import::import(vault, &docs, &opts).await?;
     let pack = find(vault, name).await?.ok_or_else(|| Error::invalid(format!("{MANIFEST} was not written")))?;
     let mut changes = vec![vault::assert(&pack, SESSION, Value::String(vault.session()), Pick::All)?];
     for e in report.written.iter().filter(|r| r.error.is_none()).filter_map(|r| r.entity.as_deref()) {
