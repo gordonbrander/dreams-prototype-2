@@ -43,7 +43,7 @@ ureq = "3.4"
 uuid = { version = "1", features = ["v7"] }
 dotenvy = "0.15.7"
 # Plugins (src/plugin): sandboxed Luau, and the pure helpers they get.
-mlua = { version = "0.11", features = ["luau", "serialize"] }
+mlua = { version = "=0.11.6", features = ["luau", "serialize"] }
 url = "2.5.8"
 hmac = "=0.13.0-rc.5"
 jiff = "1.1.0"
