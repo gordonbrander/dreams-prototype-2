@@ -164,6 +164,9 @@ async fn dialog_does_what_dreams_needs() -> Result<()> {
     // Content-derived ids are stable.
     assert_eq!(Entity::of(&("feed", "key")), Entity::of(&("feed", "key")));
     assert_ne!(Entity::of(&("feed", "key")), Entity::of(&("feed", "other")));
+    // Seeded and pack notes derive their ids from (namespace, path): a change
+    // to the hash would split them from the ones every vault already has.
+    assert_eq!(Entity::of(&("dreams", "skills/dreams.md")).to_string(), "did:key:z6MkEyxxN3eZAQrvqroXSYgiEB9urqLHQVcDzsXJh49cdCxf");
 
     // Retract every fact of an entity.
     let all: Vec<Artifact> = branch.claims().select(ArtifactSelector::new().of(note.clone())).to_owned().perform(&env).await?.try_collect().await?;

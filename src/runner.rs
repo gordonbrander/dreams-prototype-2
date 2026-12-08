@@ -95,13 +95,18 @@ pub struct Context {
     /// Where a command may write its last message instead of stdout.
     pub out: PathBuf,
     pub exe: PathBuf,
+    /// A folder of the skills the agent gets, one `<name>/SKILL.md` each,
+    /// for agents that load skills from files rather than over MCP.
+    pub skills: PathBuf,
+    /// The names of the skills the agent gets; None for every skill.
+    pub skill_names: Option<Vec<String>>,
 }
 
 impl Context {
     /// A context with a fresh scratch folder for `{mcp}` and `{out}`.
-    pub fn new(vault: &Path, task: &str, run: &str, session: &str) -> Result<Context> {
+    pub fn new(vault: &Path, task: &str, run: &str, session: &str, skill_names: Option<Vec<String>>) -> Result<Context> {
         let scratch = std::env::temp_dir().join(format!("dreams-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&scratch)?;
+        std::fs::create_dir_all(scratch.join("skills"))?;
         let ctx = Context {
             vault: vault.to_path_buf(),
             task: task.into(),
@@ -110,6 +115,8 @@ impl Context {
             mcp: scratch.join("mcp.json"),
             out: scratch.join("last-message"),
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dreams")),
+            skills: scratch.join("skills"),
+            skill_names,
         };
         std::fs::write(&ctx.mcp, ctx.mcp_config())?;
         Ok(ctx)
@@ -122,7 +129,17 @@ impl Context {
         }
     }
 
-    fn pairs(&self) -> [(&'static str, String); 7] {
+    /// Write the agent's skills into `skills`: those it is given, or all.
+    pub fn write_skills(&self, all: &[crate::skill::Skill]) -> Result<()> {
+        for s in all.iter().filter(|s| self.skill_names.as_ref().is_none_or(|names| names.contains(&s.name.0))) {
+            let dir = self.skills.join(&s.name.0);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("SKILL.md"), s.text())?;
+        }
+        Ok(())
+    }
+
+    fn pairs(&self) -> [(&'static str, String); 8] {
         [
             ("vault", self.vault.to_string_lossy().into_owned()),
             ("task", self.task.clone()),
@@ -131,6 +148,7 @@ impl Context {
             ("mcp", self.mcp.to_string_lossy().into_owned()),
             ("out", self.out.to_string_lossy().into_owned()),
             ("exe", self.exe.to_string_lossy().into_owned()),
+            ("skills", self.skills.to_string_lossy().into_owned()),
         ]
     }
 
@@ -150,7 +168,7 @@ impl Context {
         let mut env: Vec<(String, String)> = self
             .pairs()
             .into_iter()
-            .filter(|(name, _)| *name != "exe" && *name != "out")
+            .filter(|(name, _)| !["exe", "out", "skills"].contains(name))
             .map(|(name, value)| (format!("DREAMS_{}", name.to_ascii_uppercase()), value))
             .collect();
         let mut path = self.exe.parent().map(Path::to_path_buf).unwrap_or_default().to_string_lossy().into_owned();
@@ -164,7 +182,7 @@ impl Context {
     }
 
     pub fn mcp_config(&self) -> String {
-        json!({ "mcpServers": { "dreams": crate::mcp::server_entry(&self.exe, &self.vault, Some(&self.session)) } })
+        json!({ "mcpServers": { "dreams": crate::mcp::server_entry(&self.exe, &self.vault, Some(&self.session), self.skill_names.as_deref().unwrap_or_default()) } })
             .to_string()
     }
 }
@@ -253,7 +271,7 @@ pub fn last_message(out_file: &Path, stdout: &[u8]) -> Vec<u8> {
 /// return its last message. A command that does not start, times out, or
 /// exits non-zero is an error.
 pub async fn invoke(runner: &Runner, vault: &Path, name: &str, prompt: &str) -> Result<String> {
-    let ctx = Context::new(vault, name, "", name)?;
+    let ctx = Context::new(vault, name, "", name, None)?;
     let cwd = work_dir(vault, None);
     std::fs::create_dir_all(&cwd)?;
     let timeout = Duration::from_secs(runner.timeout_secs()?);
@@ -280,6 +298,8 @@ mod tests {
             mcp: "/tmp/r/mcp.json".into(),
             out: "/tmp/r/out".into(),
             exe: "/bin/dreams".into(),
+            skills: "/tmp/r/skills".into(),
+            skill_names: None,
         }
     }
 
@@ -300,6 +320,15 @@ mod tests {
         assert!(get("PATH").starts_with("/bin"));
         let cfg: serde_json::Value = serde_json::from_str(&ctx().mcp_config()).unwrap();
         assert_eq!(cfg["mcpServers"]["dreams"]["args"][3], "did:key:zT");
+    }
+
+    #[test]
+    fn a_task_with_skills_gets_only_those() {
+        let c = Context { skill_names: Some(vec!["a".into()]), ..ctx() };
+        assert_eq!(c.resolve(&["--skill".into(), "{skills}".into()]), ["--skill", "/tmp/r/skills"]);
+        let cfg: serde_json::Value = serde_json::from_str(&c.mcp_config()).unwrap();
+        let args = cfg["mcpServers"]["dreams"]["args"].as_array().unwrap();
+        assert_eq!(args[args.len() - 2..], [serde_json::json!("--skill"), serde_json::json!("a")]);
     }
 
     #[test]

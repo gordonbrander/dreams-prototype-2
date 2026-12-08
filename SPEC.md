@@ -202,6 +202,8 @@ The Task concept also requires `dreams.note/path`, and so does the Runner concep
 
 - **Runner:** `dreams.runner/command` (an ordered argv, §7.3), `dreams.runner/timeout` (`text:`)
 - **Webhook:** `dreams.http/url`, and optional `dreams.http/method` (default `POST`), `dreams.http/header` (a JSON object of strings), `dreams.http/body` (a JSON template) and `dreams.runner/timeout` (default `30s`). A task may name one as its runner (§10.1).
+- **Task skills:** `dreams.task/skills` (`text:`, optional): the names of the skills the task's agent gets, as a JSON list (§7.3). Left out, it gets every skill. A version freezes the list, not the skills' text.
+- **Pack:** `dreams.pack/name` (`text:`), and the note's path, title and content (its README): a pack's manifest (§11.1). `dreams.pack/pack` (`entity:`, `all:`) links whatever a pack installed to its manifest; `dreams.pack/session` (`text:`, `all:`) on the manifest holds the session DIDs that installed it, one per device. Both are written only by the CLI.
 - **Version:** `dreams.version/source` (`entity:`), the task, runner or webhook that a version freezes (§10.3).
 - **Run:** `dreams.run/task` (`entity:`), `dreams.run/version` (`entity:`, the task version that ran, §10.3), `dreams.run/peer` (`text:`, device DID), `dreams.run/started` and `dreams.run/finished` (`natural:`), `dreams.run/exit-code` (`integer:`, optional), `dreams.run/error` (`text:`, optional). The agent's last message goes in `content`.
 - **Feed:** `dreams.http/url`, `dreams.feed/instructions` (optional), `dreams.http/etag` and `dreams.http/last-modified` (optional, the last response's validators), and html2feed options, each optional: `dreams.feed/include` and `exclude` (`all:` globs), `item-selector`, `link-selector`, `title-selector`, `date-selector`, `summary-selector` (CSS), `limit` (`natural:`), `force-scrape` (`boolean:`)
@@ -309,6 +311,8 @@ Dialog's `Importer` trait is only `Stream<Item = Result<Artifact, _>>`. The JSON
 
 - A file's relative path is its `dreams.note/path`.
 - An existing note with that path is updated, not duplicated, so re-importing is idempotent.
+- **Ids.** A document that names no `_entity`, at a path no note has, gets a new random id: to `import`, a path is only a name, and two notes that happen to share one are two notes. Ids are derived from `(namespace, path)` (`EntityExt::of`) only where a namespace owns its paths: the seed (`dreams`, §11) and a pack (`packs/<name>`, §11.1). Devices that seed or install apart then write the same entities, and a sync merges them.
+- **Definitions.** `_concept: concept` (with `name`, `description`, `with`) defines a concept (§5.2), and `_concept: rule` (with `deduce`, `when`) installs a rule (§5.4). They have no path, and they are defined before the other documents, which may use them.
 - `--domain <d>` sets the domain for unmapped keys (default `dreams.json`).
 - A `.jsonl` file imports one entity per line, with no path.
 
@@ -479,7 +483,8 @@ The spike's task model was its most worked-out part (`docs/proposals/scheduled-t
 Runners carry over unchanged in behavior:
 
 - `command` is an argv array, run without a shell.
-- The tokens `{vault} {task} {run} {mcp} {out} {exe}` are substituted.
+- The tokens `{vault} {task} {run} {mcp} {out} {skills} {exe}` are substituted.
+- `{skills}` is a folder of the task's skills (all of them, or the ones its `skills` names), one `<name>/SKILL.md` each, for agents that load skills from files. The `{mcp}` server offers the same ones (`serve --skill <name>`).
 - The prompt goes to stdin. The last message is read from stdout, or from `{out}`.
 - The environment includes `DREAMS_VAULT`, `DREAMS_TASK`, `DREAMS_RUN`, `DREAMS_SESSION` and `DREAMS_MCP`.
 
@@ -554,7 +559,7 @@ A task note syncs, but it runs only where it is deployed. What runs is not the n
 - **Changes after deploy.** When the live task and runner make a version other than the deployed one, the task shows `changed`. The deployed version keeps running, and the edit runs after the next deploy. This covers edits that arrive by sync.
 - **What stops a deployed task.** Disabling it, deleting the task note, or deleting its runner note.
 - **Who may deploy.** Agents cannot deploy.
-- **Not pinned.** What the agent reads while it runs, such as skills and notes, and the agent's own binary.
+- **Not pinned.** What the agent reads while it runs, such as skills and notes, and the agent's own binary. A task's `skills` list is pinned: which skills it gets, not their text.
 
 ### 10.4 Sessions and no self-wake
 
@@ -599,6 +604,16 @@ dreams marks protected entities with `dreams.note/protected = true`. A version i
   - `daily-note`, `bookmark`, `brief`.
 - prompts: `daily`, `intention`, `bookmark`, `brief`
 - dormant tasks: `tasks/brief.json`, `tasks/pull-feeds.json`
+
+### 11.1 Packs
+
+A pack is a folder of documents with a `manifest.yaml` (`_concept: pack`, `name`). `dreams pack install <dir>` is an import with an identity:
+
+- **Where.** Each document is written at `packs/<name>/<path>`, with an id derived from (`packs/<name>`, path), so ids don't depend on the prefix. A pack name is lowercase letters, digits and `-`, so its namespace never equals the seed's. Links between a pack's documents resolve within the pack first, then in the vault.
+- **Which pack.** Every entity the install writes, its concepts and rules too, gets `dreams.pack/pack`. Installing again writes what changed and removes what the pack no longer has: an entity no other pack links is deleted, and one that another pack links (a concept two packs define alike) loses only this link. Deleting a task note stops its deploy.
+- **Edits.** A pack installs as the session `pack:<name>`, and records that session's DID on its manifest. A pack note whose `by` is not one of those was written by someone else since, an edit or a rename: an install leaves it and reports it, unless `--force`. A note at a pack path that doesn't link the pack is never written.
+- **Uninstall** removes every entity linked to the pack, and keeps edited notes as the user's, without the link. What agents wrote through the pack's concepts doesn't link the pack, and stays.
+- **Trust.** Tasks a pack installs are dormant until deployed. Skills are not pinned by a deploy (§10.3), so a pack's skills reach agents already deployed: installing a pack trusts its skills.
 
 Seeding asserts only facts whose values differ from the defaults. Seeded entities get content-derived ids from their paths, so two devices that seed independently converge instead of conflicting. This fixes the spike's known problem where vaults seeded by different binary versions conflicted on sync.
 

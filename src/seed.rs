@@ -52,7 +52,7 @@ const PROTECTED: &str = "runners/";
 /// Write every built-in note whose facts differ from the default.
 pub async fn seed(vault: &Vault) -> Result<Vec<FileResult>> {
     let docs: Vec<(String, String)> = FILES.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
-    let results = import::import(vault, &docs, &Options { derive_ids: true, ..Default::default() }).await?;
+    let results = import::import(vault, &docs, &Options { ids: import::Ids::Namespace("dreams".into()), ..Default::default() }).await?;
     for (path, _) in FILES.iter().filter(|(p, _)| p.starts_with(PROTECTED)) {
         let n = entity::get(vault, path).await?;
         if !n.is_protected() {

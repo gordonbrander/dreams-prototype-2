@@ -298,7 +298,7 @@ pub fn writable(the: &str, trusted: bool) -> Result<()> {
     if the.starts_with("dialog.") || the.starts_with("dreams.deploy/") || the.starts_with("dreams.version/") {
         return Err(Error::protected(the));
     }
-    if MANAGED.contains(&the) || (the == PROTECTED && !trusted) {
+    if MANAGED.contains(&the) || ((the == PROTECTED || the.starts_with("dreams.pack/")) && !trusted) {
         return Err(Error::invalid(format!("{the} is maintained by dreams; write content, path or title instead")));
     }
     Ok(())

@@ -6,7 +6,7 @@ use dialog_query::{Attribute, Concept, Entity};
 use crate::concepts::{note, version};
 use std::path::Path as FsPath;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::runner::parse_duration;
 
 /// The runner that executes this task
@@ -34,6 +34,11 @@ pub struct When(pub String);
 #[domain("dreams.task")]
 pub struct Cwd(pub String);
 
+/// Names of the skills the agent gets, as a JSON list. Left out, it gets every skill
+#[derive(Attribute, Clone, PartialEq)]
+#[domain("dreams.task")]
+pub struct Skills(pub String);
+
 /// A scheduled agent. Fires every interval, or when its `when` query's results change.
 #[derive(Concept, Clone, Debug)]
 pub struct Task {
@@ -45,6 +50,7 @@ pub struct Task {
     pub prompt: Option<Prompt>,
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
+    pub skills: Option<Skills>,
 }
 
 /// A task frozen by a deploy. Its id is the hash of its facts; it never changes. It has no path: it is not a task.
@@ -57,6 +63,7 @@ pub struct TaskVersion {
     pub prompt: Option<Prompt>,
     pub when: Option<When>,
     pub cwd: Option<Cwd>,
+    pub skills: Option<Skills>,
 }
 
 /// A version freezes a task with its runner's version: its id is the hash
@@ -72,6 +79,7 @@ impl TaskVersion {
             prompt: task.prompt.clone(),
             when: task.when.clone(),
             cwd: task.cwd.clone(),
+            skills: task.skills.clone(),
         };
         v.this = version::id(&v.facts());
         v
@@ -87,6 +95,7 @@ impl TaskVersion {
         facts.extend(self.prompt.as_ref().map(|p| version::fact(Prompt::the(), text(&p.0))));
         facts.extend(self.when.as_ref().map(|w| version::fact(When::the(), text(&w.0))));
         facts.extend(self.cwd.as_ref().map(|c| version::fact(Cwd::the(), text(&c.0))));
+        facts.extend(self.skills.as_ref().map(|s| version::fact(Skills::the(), text(&s.0))));
         facts
     }
 
@@ -104,7 +113,16 @@ impl Task {
     }
 
     pub fn check(&self) -> Result<()> {
-        self.every_secs().map(|_| ())
+        self.every_secs()?;
+        self.skills().map(|_| ())
+    }
+
+    /// The names of the skills its agent gets; None for every skill.
+    pub fn skills(&self) -> Result<Option<Vec<String>>> {
+        let Some(s) = &self.skills else { return Ok(None) };
+        serde_json::from_str(&s.0)
+            .map(Some)
+            .map_err(|_| Error::invalid(format!("task {}: skills must be a JSON list of skill names", self.path.0)))
     }
 
     /// Where its receipts go: `runs/<path without extension>/`.
@@ -141,6 +159,7 @@ mod tests {
             prompt: Some(Prompt("go".into())),
             when: Some(When("{}".into())),
             cwd: Some(Cwd("w".into())),
+            skills: None,
         };
         let v = TaskVersion::of(&task, &RunnerVersion::of(&runner).this);
         assert_eq!(v.this.to_string(), "did:key:z6MkA6hRjaaJsVQbXcFEduEmonRyfZCLCs4kQrS1jf1nuHzy");

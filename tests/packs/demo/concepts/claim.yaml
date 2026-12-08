@@ -1,0 +1,7 @@
+_concept: concept
+name: demo-claim
+description: A claim, with its source
+with:
+  path: {the: dreams.note/path, as: "text:", description: Where the note lives}
+  text: {the: demo.claim/text, as: "text:", description: What is claimed}
+  source: {the: demo.claim/source, as: "text:", description: Where it was claimed}

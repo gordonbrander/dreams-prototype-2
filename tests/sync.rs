@@ -200,3 +200,44 @@ async fn sync_ucan() {
     assert!(!report.errors.is_empty(), "B is refused: {report:?}");
     assert!(entity::get(&b, "notes/after.md").await.is_err());
 }
+
+#[test]
+fn two_devices_that_install_a_pack_apart_converge() {
+    run(pack_converges());
+}
+
+async fn pack_converges() {
+    use dreams::pack;
+    let base = std::env::temp_dir().join(format!("dreams-sync-{}", uuid::Uuid::now_v7()));
+    let _dirs = Dirs(vec![base.clone()]);
+    let (a_dir, b_dir, remote) = (base.join("a"), base.join("b"), base.join("remote"));
+    drop((Vault::open(&a_dir).await.unwrap(), Vault::open(&b_dir).await.unwrap()));
+    let a = Vault::open(&a_dir).await.unwrap();
+    let b = Vault::open(&b_dir).await.unwrap();
+    peer::add_remote(&a, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap();
+    concept::put(&a, "note", content("notes/x.md", "one\n"), false).await.unwrap();
+    a.push().await.unwrap();
+    peer::device_add(&a, &b.device()).await.unwrap();
+    peer::add_remote(&b, "vault", "origin", remote.to_str().unwrap(), None).await.unwrap();
+    b.pull().await.unwrap();
+
+    // Both install the pack without seeing each other.
+    let (name, docs) = pack::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packs/demo")).unwrap();
+    for dir in [&a_dir, &b_dir] {
+        let v = Vault::open_as(dir, &pack::session(&name)).await.unwrap();
+        pack::install(&v, &name, &docs, false).await.unwrap();
+    }
+    a.push().await.unwrap();
+    b.pull().await.unwrap();
+    b.push().await.unwrap();
+    a.pull().await.unwrap();
+
+    for v in [&a, &b] {
+        let at = v.having(note::PATH, dialog_artifacts::Value::String("packs/demo/tasks/hello.json".into())).await.unwrap();
+        assert_eq!(at.len(), 1, "one entity per pack path");
+    }
+    // Neither device reads the other's install as an edit.
+    let v = Vault::open_as(&b_dir, &pack::session(&name)).await.unwrap();
+    let report = pack::install(&v, &name, &docs, false).await.unwrap();
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+}

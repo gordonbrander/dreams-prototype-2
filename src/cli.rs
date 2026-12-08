@@ -55,7 +55,11 @@ enum Command {
     /// Seed the built-in notes again: write every fact that differs from the default.
     RestoreDefaults,
     /// Serve MCP (2026-07-28, stateless) over stdio.
-    Serve,
+    Serve {
+        /// Offer only this skill, by name (repeat for more). Default: every skill.
+        #[arg(long)]
+        skill: Vec<String>,
+    },
     /// Print how a host starts `serve` on this vault, as one `mcpServers` entry.
     /// For example: claude mcp add-json dreams "$(dreams mcp-json)"
     McpJson,
@@ -83,6 +87,10 @@ enum Command {
         #[arg(long, default_value = import::DEFAULT_DOMAIN)]
         domain: String,
     },
+    /// Content packs: folders of runners, skills, prompts, tasks, webhooks,
+    /// concepts and rules, with a manifest.yaml, installed under packs/<name>/.
+    #[command(subcommand)]
+    Pack(PackCmd),
     /// Write every note to a folder, at its path, as a document of the
     /// concept it was last written through (or note).
     Export {
@@ -174,6 +182,9 @@ enum TaskCmd {
         /// Fire when a note of this concept changes.
         #[arg(long = "type")]
         concept: Option<String>,
+        /// Give the agent only this skill, by name (repeat for more). Default: every skill.
+        #[arg(long)]
+        skill: Vec<String>,
     },
     /// Every task and its state on this device.
     List,
@@ -405,6 +416,26 @@ enum ConceptCmd {
 }
 
 #[derive(Subcommand)]
+enum PackCmd {
+    /// Install a pack folder, or update it: what the pack dropped is removed. Its tasks run after `task deploy`.
+    Install {
+        dir: PathBuf,
+        /// Overwrite pack notes edited here.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Installed packs.
+    List,
+    /// Remove everything a pack installed. Pack notes edited here are kept as yours.
+    Uninstall {
+        name: String,
+        /// Remove pack notes edited here too.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum RuleCmd {
     /// Install a deductive rule from a file in formal notation (or `-`).
     Add { file: PathBuf },
@@ -523,16 +554,16 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
             let v = open(&dir, &cli.session).await?;
             report(out, json, seed::seed(&v).await?)?;
         }
-        Command::Serve => {
+        Command::Serve { skill } => {
             install_tracing("warn");
             let v = open(&dir, &cli.session).await?;
             let search = Search::open(&dir)?;
-            mcp::serve(v, search).await?;
+            mcp::serve(v, search, skill).await?;
         }
         Command::McpJson => {
             let exe = std::env::current_exe()?;
             let session = (cli.session != "dreams").then_some(cli.session.as_str());
-            print_json(out, &mcp::server_entry(&exe, &dir, session))?;
+            print_json(out, &mcp::server_entry(&exe, &dir, session, &[]))?;
         }
         Command::Note(cmd) => note_cmd(cmd, &open(&dir, &cli.session).await?, &dir, stdin, out, json).await?,
         Command::Query { file, limit } => {
@@ -584,9 +615,24 @@ async fn execute(cli: Cli, stdin: &mut dyn Read, out: &mut dyn Write, confirm: C
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 vec![(name, std::fs::read_to_string(&path)?)]
             };
-            let results = import::import(&v, &docs, &Options { domain, derive_ids: false }).await?;
+            let results = import::import(&v, &docs, &Options { domain, ..Default::default() }).await?;
             report(out, json, results)?;
         }
+        Command::Pack(cmd) => match cmd {
+            PackCmd::Install { dir: from, force } => {
+                let (name, docs) = crate::pack::read(&from)?;
+                let v = open(&dir, &crate::pack::session(&name)).await?;
+                pack_report(out, json, crate::pack::install(&v, &name, &docs, force).await?)?;
+                if !json {
+                    writeln!(out, "Its tasks run here after `dreams task deploy`.")?;
+                }
+            }
+            PackCmd::List => print_json(out, &crate::pack::list(&open(&dir, &cli.session).await?).await?)?,
+            PackCmd::Uninstall { name, force } => {
+                let v = open(&dir, &crate::pack::session(&name)).await?;
+                pack_report(out, json, crate::pack::uninstall(&v, &name, force).await?)?;
+            }
+        },
         Command::Export { dir: to, concept } => {
             let v = open(&dir, &cli.session).await?;
             report(out, json, import::export(&v, &to, concept.as_deref()).await?)?;
@@ -778,7 +824,7 @@ async fn task_cmd(
     confirm: Confirm<'_>,
 ) -> anyhow::Result<()> {
     match cmd {
-        TaskCmd::Add { path, runner, every, prompt, title, cwd, when, tag, glob, concept } => {
+        TaskCmd::Add { path, runner, every, prompt, title, cwd, when, tag, glob, concept, skill } => {
             runner::parse_duration(&every)?;
             let prompt = match prompt.as_deref() {
                 Some("-") => Some(read_text(Path::new("-"), stdin)?),
@@ -804,6 +850,9 @@ async fn task_cmd(
             }
             if let Some(t) = title {
                 put = put.field("title", json!(t));
+            }
+            if !skill.is_empty() {
+                put = put.field("skills", json!(skill));
             }
             concept::put(v, "task", put, true).await?;
             writeln!(out, "wrote {path}; it runs here after `dreams task deploy {path}`")?;
@@ -1041,6 +1090,22 @@ fn report(out: &mut dyn Write, json: bool, results: Vec<FileResult>) -> io::Resu
         }
     }
     Ok(())
+}
+
+fn pack_report(out: &mut dyn Write, json: bool, r: crate::pack::Report) -> io::Result<()> {
+    if json {
+        return print_json(out, &r);
+    }
+    for s in &r.skipped {
+        writeln!(out, "skipped  {s}")?;
+    }
+    for p in &r.removed {
+        writeln!(out, "removed  {p}")?;
+    }
+    for k in &r.kept {
+        writeln!(out, "kept     {k}")?;
+    }
+    report(out, false, r.written)
 }
 
 fn print_json<T: Serialize>(out: &mut dyn Write, value: &T) -> io::Result<()> {

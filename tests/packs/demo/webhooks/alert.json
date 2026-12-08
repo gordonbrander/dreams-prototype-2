@@ -1,0 +1,6 @@
+{
+  "_concept": "webhook",
+  "title": "Alert",
+  "url": "https://example.invalid/hook",
+  "body": {"text": "{task}"}
+}

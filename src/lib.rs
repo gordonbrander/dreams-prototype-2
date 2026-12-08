@@ -15,6 +15,7 @@ pub mod markdown;
 pub mod mcp;
 pub mod notation;
 pub mod opml;
+pub mod pack;
 pub mod peer;
 pub mod note;
 pub mod prompt;

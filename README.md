@@ -347,7 +347,9 @@ dreams task add tasks/triage.md --runner runners/claude.json --every 15m --tag i
 - an item arrived from a feed tagged `research`;
 - a daily note has an intention but no brief.
 
-The rows that changed are added to the end of the prompt, under "Changed since last run:". Each run writes as its own session, and rows whose note was last written by the task itself are left out. So a task does not wake itself up.
+The rows that changed are added to the end of the prompt, under "Changed since last run:".
+
+A task's agent gets every skill, unless the task names some: `--skill brief --skill daily-note` (the `skills` field, a list of names). The MCP server it is given then offers only those, and so does the `{skills}` folder. Each run writes as its own session, and rows whose note was last written by the task itself are left out. So a task does not wake itself up.
 
 `task check` shows whether a task is due and which rows changed. Nothing runs.
 
@@ -361,7 +363,7 @@ Over MCP, `deploy_task` asks you through your MCP client (elicitation) to confir
 
 ### Runners
 
-A runner is an argv, run without a shell. The prompt goes to stdin, and the last message is read from stdout (or from the `{out}` file). The tokens `{vault}`, `{task}`, `{run}`, `{mcp}`, `{out}`, and `{exe}` are replaced. The environment has `DREAMS_VAULT`, `DREAMS_TASK`, `DREAMS_RUN`, `DREAMS_SESSION`, and `DREAMS_MCP`.
+A runner is an argv, run without a shell. The prompt goes to stdin, and the last message is read from stdout (or from the `{out}` file). The tokens `{vault}`, `{task}`, `{run}`, `{mcp}`, `{out}`, `{skills}` and `{exe}` are replaced. `{skills}` is a folder of the task's skills, one `<name>/SKILL.md` each, for agents that load skills from files: the seeded `pi` runner passes it as `--skill {skills}`. The environment has `DREAMS_VAULT`, `DREAMS_TASK`, `DREAMS_RUN`, `DREAMS_SESSION`, and `DREAMS_MCP`.
 
 ```
 dreams runner add runners/claude-fast.json --timeout 5m -- \
@@ -437,6 +439,36 @@ Feeds subscribed before html2feed were keyed by their RSS ids. Where html2feed's
 To pull feeds twice a day, deploy `tasks/pull-feeds.json`. To wake an agent on new items, deploy it then add a task that triggers on items: `--type feed-item`, or a `--when` query on one feed.
 
 Item text comes from outside the vault, and the agents that read it have tools. Treat it as data, not instructions. The MCP server's instructions and the `dreams` skill tell agents so.
+
+## Packs
+
+A pack is a folder of documents that sets up a vault for one job: runners, skills, prompts, tasks, webhooks, feeds, concepts and rules, with a `manifest.yaml`:
+
+```
+miner/
+  manifest.yaml          _concept: pack, name: miner, title, and a README as content
+  runners/sisyphus.json  _concept: runner
+  skills/miner-brief.md  _concept: skill
+  tasks/watch.json       _concept: task, runner: runners/sisyphus.json, skills: [miner-brief]
+  webhooks/alert.json    _concept: webhook
+  concepts/claim.yaml    _concept: concept, name: claim, description, with
+  rules/sourced.yaml     _concept: rule, deduce, when
+```
+
+```
+dreams pack install ./miner      # install, or update: what the pack dropped is removed
+dreams pack list
+dreams pack uninstall miner
+dreams task deploy               # the pack's tasks are dormant until you deploy them
+```
+
+- **Where it goes.** Each document is written at `packs/<name>/<its path>`. A link in a pack names a document of the pack first (`runners/sisyphus.json`), then a note of the vault (`runners/claude.json`, the seeded one).
+- **Ids.** A pack note's id is derived from `packs/<name>` and its path, so two devices that install the same pack converge when they sync. Plain `import` gives new notes random ids: there the path is only a name.
+- **Which pack.** Everything a pack installs links it with `dreams.pack/pack`, the concepts and rules too. That is how an update knows what the pack dropped, and how `uninstall` knows what to remove. What agents write through a pack's concepts is not the pack's, and stays.
+- **Your edits stay yours.** A pack installs as its own session. An update leaves a pack note that someone else wrote since (an edit, a rename) as it is, and says so; `--force` overwrites it. `uninstall` keeps such notes as yours. A note at a pack path that the pack didn't write is never touched.
+- **Trust.** Nothing a pack installs runs until you deploy it, and an update to a deployed task shows as `changed` until you deploy again. But skills aren't pinned by a deploy: an agent reads the skills of the moment. Install packs you trust, and name a pack's skills `<pack>-<name>`, since a skill with a seeded skill's name shadows it.
+
+`import` also reads concept and rule documents: `_concept: concept` with a `name` defines a concept, and `_concept: rule` installs a rule.
 
 ## Sync between your devices
 
@@ -529,7 +561,7 @@ dreams export ~/links --concept bookmark    # only bookmarks
 A file's path relative to the folder is its note's path. Importing again updates the same notes. In JSON and YAML:
 
 - `title`, `content`, and `tags` are the note's fields.
-- `_concept: <name>` makes the document that concept's fields by name, checked like a write through it. An entity field takes a path: `runner: runners/claude.json`. `_entity` names the entity, so a document keeps its id when imported elsewhere, and renames its note when put at a new path. A concept's field names never start with `_`.
+- `_concept: <name>` makes the document that concept's fields by name, checked like a write through it. `_concept: concept` (with `name`, `description` and `with`) defines a concept, and `_concept: rule` (with `deduce` and `when`) installs a rule; these have no path. An entity field takes a path: `runner: runners/claude.json`. `_entity` names the entity, so a document keeps its id when imported elsewhere, and renames its note when put at a new path. A concept's field names never start with `_`.
 - A key that names a domain, such as `dreams.task` or `me.recipes`, holds that domain's relations. This is the shape `note get --raw` writes.
 - A string `dreams:///<path>` is a link to the note at that path.
 - Other keys go in the `--domain` (default `dreams.json`), as `<domain>/<key in kebab-case>`. A key that is not a valid relation name is reported and skipped, not renamed.
@@ -582,7 +614,7 @@ Not on remotes, yet. See [Sync](#sync-between-your-devices).
 dreams [--vault DIR] [--json] [--session NAME] <command>
 
   init | restore-defaults                     create the vault; seed the built-ins (again)
-  serve | mcp-json                            MCP over stdio; print the host's server entry
+  serve [--skill NAME]... | mcp-json          MCP over stdio; print the host's server entry
 
   note put <path> [FILE]                      create or update (Markdown, JSON, or YAML by extension)
   note get <path | dreams://… | did:key:…> [--raw]
@@ -599,8 +631,9 @@ dreams [--vault DIR] [--json] [--session NAME] <command>
   doctor                                      husks, path collisions, set-aside rules
   reindex
   import <dir|file> [--domain D] | export <dir> [--concept C]
+  pack install <dir> [--force] | list | uninstall <name> [--force]
 
-  task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR]
+  task add <path> --runner R --every 1h [--prompt TEXT|-] [--when FILE] [--tag T] [--glob G] [--type C] [--cwd DIR] [--skill NAME]...
   task list | deploy [<task>] [--yes] | disable <task> | rm <task>
   task check <task> | run <task> [--now [--env FILE]] | runs <task>
   runner add <path> [--timeout 10m] -- <command>... | list

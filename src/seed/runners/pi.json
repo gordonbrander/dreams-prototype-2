@@ -5,6 +5,8 @@
     "pi",
     "-p",
     "--no-extensions",
+    "--skill",
+    "{skills}",
     "-"
   ],
   "timeout": "10m"

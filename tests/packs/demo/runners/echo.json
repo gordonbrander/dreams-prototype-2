@@ -1,0 +1,6 @@
+{
+  "_concept": "runner",
+  "title": "Echo",
+  "command": ["cat"],
+  "timeout": "1m"
+}

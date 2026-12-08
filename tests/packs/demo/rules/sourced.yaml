@@ -1,0 +1,8 @@
+_concept: rule
+deduce:
+  description: A claim that names its source
+  with:
+    sourced: {the: demo.claim/sourced, as: "text:"}
+when:
+  - assert: {with: {is: {the: demo.claim/source, as: "text:"}}}
+    where: {this: {"?": {name: this}}, is: {"?": {name: sourced}}}
