@@ -483,6 +483,26 @@ fn host_modules<'s>(
     let fetch = scope.create_function(|lua, args: Table| crate::plugin::http::fetch(lua, host, args))?;
     modules.insert("http", table(vec![("fetch", f(fetch))])?);
 
+    // @dreams/vault
+    use crate::plugin::host_vault as vault;
+    let get = scope.create_function(|lua, a| vault::get(lua, host, a))?;
+    let list = scope.create_function(|lua, a| vault::list(lua, host, a))?;
+    let search = scope.create_function(|lua, a| vault::search(lua, host, a))?;
+    let query = scope.create_function(|lua, a| vault::query(lua, host, a))?;
+    let put = scope.create_function(|lua, a| vault::put(lua, host, a))?;
+    let delete = scope.create_function(|lua, a| vault::delete(lua, host, a))?;
+    modules.insert(
+        "vault",
+        table(vec![
+            ("get", f(get)),
+            ("list", f(list)),
+            ("search", f(search)),
+            ("query", f(query)),
+            ("put", f(put)),
+            ("delete", f(delete)),
+        ])?,
+    );
+
     // @dreams/json
     let encode = scope.create_function(|lua, v: Value| {
         let j: Json = lua.from_value(v).map_err(|e| fail(lua, &format!("json.encode: {}", message(&e))))?;

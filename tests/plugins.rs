@@ -805,3 +805,141 @@ async fn the_daemon_keeps_firing_tasks_after_a_plugin_hits_its_budget() {
     assert_eq!(error("hog").as_deref(), Some("used more than 2MiB of memory"));
     assert_eq!(error("fine"), None);
 }
+
+// ---- vault ----------------------------------------------------------------------
+
+/// Deploy `main.lua` as plugin `name` and invoke it with `input`.
+async fn vault_run(v: &Vault, name: &str, manifest: &str, main: &str, input: Json) -> Outcome {
+    plugin(v, name, manifest, &[("main.lua", main)]).await;
+    plugin::apply(v, &plugin::plan(v, &format!("plugins/{name}"), None).await.unwrap()).await.unwrap();
+    invoke(v, name, input).await
+}
+
+const CALL: &str =
+    "local vault = require('@dreams/vault')\nreturn { main = function(i) return { r = vault[i.call](i.a, i.b) } end }";
+
+async fn entity_of(v: &Vault, path: &str) -> String {
+    dreams::entity::resolve(v, path).await.unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_outside_the_grant_are_violations() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    files(&v, &[("pub/a.md", "# A\n\nopen"), ("pub/private/b.md", "hidden"), ("secret/c.md", "hidden")]).await;
+    let m = "read: {allow: [pub/], deny: [pub/private/]}\n";
+    let call = |call: &str, a: Json| json!({"call": call, "a": a});
+    let o = vault_run(&v, "r", m, CALL, call("get", json!("pub/a.md"))).await;
+    assert_eq!(o.output.unwrap()["r"]["content"], "# A\n\nopen");
+    let o = vault_run(&v, "r", m, CALL, call("list", json!({}))).await;
+    let paths: Vec<&str> =
+        o.output.as_ref().unwrap()["r"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["pub/a.md"], "the listing leaves out what the grant doesn't reach");
+    for (c, a) in
+        [("get", json!("secret/c.md")), ("get", json!("pub/private/b.md")), ("list", json!({"prefix": "secret/"}))]
+    {
+        let o = vault_run(&v, "r", m, CALL, call(c, a.clone())).await;
+        assert!(error(&o).contains("is outside the plugin's read grant") && o.violated, "{c} {a}: {o:?}");
+    }
+    let by_id = entity_of(&v, "secret/c.md").await;
+    let o = vault_run(&v, "r", m, CALL, call("get", json!(by_id))).await;
+    assert!(
+        error(&o).contains("secret/c.md is outside the plugin's read grant"),
+        "an entity id is checked where it lives: {o:?}"
+    );
+    let o = vault_run(&v, "r", "", CALL, call("search", json!("hidden"))).await;
+    assert!(error(&o).contains("no read grant") && o.violated, "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_outside_the_grant_and_into_its_own_folder_are_refused() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    let put = |path: &str| json!({"call": "put", "a": path, "b": {"content": "hi"}});
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, put("out/x.md")).await;
+    assert_eq!(o.error, None, "{o:?}");
+    assert_eq!(o.writes, ["put out/x.md (note)"]);
+    assert!(o.output.unwrap()["r"].as_str().unwrap().starts_with("did:"));
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, put("elsewhere/x.md")).await;
+    assert!(error(&o).contains("elsewhere/x.md is outside the plugin's write grant") && o.violated, "{o:?}");
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, put("out/../elsewhere/x.md")).await;
+    assert!(error(&o).contains("without .."), "{o:?}");
+    let o = vault_run(&v, "w", "write: {allow: ['']}\n", CALL, put("plugins/w/main.lua")).await;
+    assert!(error(&o).contains("plugins/w/main.lua is in the plugin's own folder") && o.violated, "{o:?}");
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, json!({"call": "delete", "a": "plugins/w/main.lua"}))
+        .await;
+    assert!(error(&o).contains("outside the plugin's write grant"), "{o:?}");
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, json!({"call": "delete", "a": "out/x.md"})).await;
+    assert_eq!(o.output, Some(json!({"r": true})), "{o:?}");
+    assert!(dreams::entity::find(&v, "out/x.md").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_with_an_entity_from_outside_the_grant_is_refused() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    files(&v, &[("secret/c.md", "mine")]).await;
+    let id = entity_of(&v, "secret/c.md").await;
+    let input = json!({"call": "put", "a": "out/c.md", "b": {"_entity": id, "content": "stolen"}});
+    let o = vault_run(&v, "w", "write: {allow: [out/]}\n", CALL, input).await;
+    assert!(error(&o).contains("secret/c.md is outside the plugin's write grant") && o.violated, "{o:?}");
+    let n = dreams::entity::get(&v, "secret/c.md").await.unwrap();
+    assert_eq!(n.text(dreams::note::CONTENT), Some("mine"), "nothing moved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_needs_read_all() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    files(&v, &[("a.md", "x")]).await;
+    let rule = json!({"find": ["path"], "when": [{"assert": {"with": {"is": {"the": "dreams.note/path", "as": "text:", "pick": "last:"}}},
+        "where": {"this": {"?": {"name": "n"}}, "is": {"?": {"name": "path"}}}}]});
+    let input = json!({"call": "query", "a": rule});
+    let o = vault_run(&v, "q", "read: {allow: ['']}\n", CALL, input.clone()).await;
+    assert!(error(&o).contains("vault.query needs read: all") && o.violated, "{o:?}");
+    let o = vault_run(&v, "q", "read: all\n", CALL, input).await;
+    let rows = o.output.unwrap_or_else(|| panic!("{:?}", o.error))["r"].clone();
+    assert!(rows.as_array().unwrap().iter().any(|r| r["path"] == "a.md"), "{rows}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protected_entities_cannot_be_written() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    dreams::seed::seed(&v).await.unwrap();
+    let before = dreams::entity::get(&v, "runners/claude.json").await.unwrap();
+    let input = json!({"call": "put", "a": "runners/claude.json", "b": {"content": "pwned"}});
+    let o = vault_run(&v, "w", "write: {allow: ['']}\n", CALL, input).await;
+    assert!(error(&o).contains("runners/claude.json is read-only") && o.writes.is_empty(), "{o:?}");
+    let o =
+        vault_run(&v, "w", "write: {allow: ['']}\n", CALL, json!({"call": "delete", "a": "runners/claude.json"})).await;
+    assert!(error(&o).contains("runners/claude.json is read-only"), "{o:?}");
+    assert_eq!(dreams::entity::get(&v, "runners/claude.json").await.unwrap().facts, before.facts);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_s_own_writes_do_not_wake_its_task() {
+    let s = sandbox();
+    let v = Vault::open(&s.0).await.unwrap();
+    // Each row writes a note with another dangling link: a row of its own query.
+    let main = "local vault = require('@dreams/vault')\nreturn { main = function(i) vault.put('out/' .. i.missing, { content = '[[more-' .. i.missing .. ']]' }) return {} end }";
+    plugin(&v, "w", "write: {allow: [out/]}\n", &[("main.lua", main)]).await;
+    put(
+        &v,
+        "task",
+        "tasks/t.json",
+        json!({"runner": "plugins/w/plugin.yaml", "every": "1s", "when": DANGLING, "input": {"missing": "{missing}"}}),
+    )
+    .await;
+    dreams::task::apply(&v, &dreams::task::plan(&v, Some("tasks/t.json")).await.unwrap()).await.unwrap();
+    let mut watches = dreams::task::Watches::default();
+    link(&v, "notes/a.md", "a-missing.md").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let report = dreams::task::tick_with(&v, &mut watches, None).await.unwrap();
+    assert_eq!(report.fired.len(), 1, "{report:?}");
+    assert_eq!(report.fired[0].error, None, "{report:?}");
+    assert!(dreams::entity::find(&v, "out/a-missing.md").await.unwrap().is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let report = dreams::task::tick_with(&v, &mut watches, None).await.unwrap();
+    assert!(report.fired.is_empty(), "the plugin's own rows don't wake it: {report:?}");
+}

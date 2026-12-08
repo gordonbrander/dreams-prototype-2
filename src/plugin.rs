@@ -6,6 +6,7 @@
 //! PluginVersion, and every invocation runs that version, never the live
 //! notes. Tasks invoke plugins on a schedule; `serve` offers their tools.
 
+pub mod host_vault;
 pub mod http;
 pub mod runtime;
 pub mod schema;
